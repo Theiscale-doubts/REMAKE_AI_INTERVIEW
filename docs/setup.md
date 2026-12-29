@@ -1,232 +1,96 @@
-# VoxHire - Tech Mock Interviewer App
+# Setup
 
-A modern, voice-first tech interview application built with React, Tailwind CSS, and TypeScript. This app allows candidates to record voice answers to technical interview questions with instant playback and export functionality.
-
-## Features
-
-- **Voice-First Interface**: Record audio answers directly in the browser
-- **Multiple Roles**: Frontend Developer, Data Scientist, Product Manager, DevOps Engineer
-- **Role-Specific Questions**: Tailored question banks for each role
-- **Audio Recording & Playback**: Built-in audio recording with instant playback
-- **Progress Tracking**: Visual progress bar and question counter
-- **Results Review**: Review all recorded answers with durations
-- **Export Functionality**: Export interview data as JSON
-- **Local Storage**: All audio data stays in the browser (no server upload)
-- **Responsive Design**: Works seamlessly on desktop and mobile devices
-- **Dark Theme**: Modern dark interface with smooth animations
-
-## Project Structure
-
-```
-voxhire-app/
-├── client/
-│   ├── public/              # Static assets
-│   ├── src/
-│   │   ├── components/      # Reusable UI components
-│   │   ├── pages/           # Page components (Home, Interview, Results)
-│   │   ├── contexts/        # React contexts (Theme)
-│   │   ├── hooks/           # Custom React hooks
-│   │   ├── lib/             # Utility functions
-│   │   ├── App.tsx          # Main app routing
-│   │   ├── main.tsx         # React entry point
-│   │   └── index.css        # Global styles
-│   └── index.html           # HTML template
-├── package.json             # Project dependencies
-├── pnpm-lock.yaml          # Dependency lock file
-├── tsconfig.json           # TypeScript configuration
-├── vite.config.ts          # Vite build configuration
-└── tailwind.config.ts      # Tailwind CSS configuration
-```
+How to run VoxHire locally and deploy it. Environment variables, endpoints and
+limits are in [operations.md](operations.md); how the interview itself works is
+in [interview-agent.md](interview-agent.md).
 
 ## Prerequisites
 
-Before you begin, ensure you have the following installed:
+- Python 3.11
+- Node.js 22 and pnpm 10 (`corepack enable` picks the version in `package.json`)
+- A Groq API key. This alone is enough to run everything.
+- Optional: an OpenAI key (second LLM provider) and a Google service account
+  (durable storage). Without Google Sheets, interviews are kept only on local disk.
 
-- **Node.js** (v18 or higher)
-- **pnpm** (v8 or higher) - Package manager
+## Run locally
 
-## Installation & Setup
-
-### 1. Extract the Project
+Backend, on `http://localhost:8000`:
 
 ```bash
-unzip voxhire-app.zip
-cd voxhire-app
+cd backend
+python -m venv venv && source venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env          # fill in GROQ_API_KEY and ADMIN_PASSWORD
+uvicorn app.main:app --reload
 ```
 
-### 2. Install Dependencies
+Frontend, on `http://localhost:3000`:
 
 ```bash
+cd frontend
 pnpm install
-```
-
-This will install all required packages including React, Tailwind CSS, and other dependencies.
-
-### 3. Start the Development Server
-
-```bash
 pnpm dev
 ```
 
-The application will start on `http://localhost:3000` (or another available port).
+The frontend calls `http://127.0.0.1:8000` unless `VITE_API_URL` is set in
+`frontend/.env`.
 
-### 4. Open in Browser
+If the backend `.env` holds Google credentials, local interviews are written to
+that spreadsheet. Set `SHEET_NAME` to a separate test sheet first.
 
-Open your web browser and navigate to `http://localhost:3000` to access the application.
+To take an interview, open `/#/admin`, sign in with `ADMIN_PASSWORD`, create an
+invite code, then use it at `/#/interview`. With neither `ADMIN_PASSWORD` nor
+`INVITE_CODES` set, no code is needed.
 
-## Usage
+## Commands
 
-### Home Page
+| Where | Command | What it does |
+|---|---|---|
+| `backend/` | `pytest` | Tests. Needs `pip install -r requirements-dev.txt`; no network or keys |
+| `frontend/` | `pnpm test` | Unit tests |
+| `frontend/` | `pnpm typecheck` | TypeScript check |
+| `frontend/` | `pnpm build` | Production build into `dist/` |
+| `frontend/` | `pnpm preview` | Serve the production build locally |
+| `frontend/` | `pnpm format` | Format with Prettier |
 
-The landing page showcases the app's features with:
-- Hero section with call-to-action buttons
-- Feature cards highlighting key capabilities
-- How-it-works section with three steps
-- Testimonial section
-- Navigation to interview and results pages
+GitHub Actions runs the tests, typecheck and build on every pull request and on
+every push to `main` (`.github/workflows/ci.yml`).
 
-### Interview Page
+## Deploy
 
-1. **Select a Role**: Choose from Frontend Developer, Data Scientist, Product Manager, or DevOps Engineer
-2. **Read Questions**: Each role has 3 tailored technical questions
-3. **Record Answers**: Click "Start recording" to begin recording your voice answer
-4. **Review & Retake**: Listen to your recording and retake if needed
-5. **Submit Answer**: Submit your answer to move to the next question
-6. **Complete Interview**: After all questions, view the completion message
+Deploy the backend and frontend together when a change touches both, and avoid
+doing it while an interview is running.
 
-### Results Page
+**Backend (Render).** `render.yaml` describes the service. Set the variables
+marked `sync: false` in the Render dashboard. Keep it at one worker: sessions and
+rate limits are held in memory.
 
-- View a summary of your interview (role, date, duration, question count)
-- Review each recorded answer with playback
-- Export interview data as JSON
-- Clear data to start fresh
+The free tier's disk is wiped on every deploy and cold start, so Google Sheets is
+the only lasting record of an interview. After deploying, check that
+`/api/healthz` reports `"status": "ok"`.
 
-## Browser Compatibility
-
-The app works best on modern browsers that support:
-- Web Audio API
-- MediaRecorder API
-- HTML5 Audio Element
-
-**Recommended Browsers:**
-- Chrome/Chromium (v60+)
-- Firefox (v55+)
-- Edge (v79+)
-- Safari (v14+)
-
-## Building for Production
-
-To create an optimized production build:
+**Frontend (Hostinger).** Set `VITE_API_URL` in `frontend/.env.production` to the
+backend URL, then:
 
 ```bash
-pnpm build
+cd frontend
+pnpm install && pnpm build
 ```
 
-The build output will be in the `dist/` directory, ready for deployment.
+Upload the contents of `frontend/dist/`, including `.htaccess`, to
+`public_html/`. The backend's `ALLOWED_ORIGINS` must list the site's address.
 
-## Technology Stack
+## Browser support
 
-- **React 19**: UI framework
-- **TypeScript**: Type-safe JavaScript
-- **Tailwind CSS 4**: Utility-first CSS framework
-- **shadcn/ui**: High-quality React components
-- **Lucide React**: Icon library
-- **Wouter**: Lightweight routing library
-- **Vite**: Fast build tool and dev server
-
-## Key Features Explained
-
-### Audio Recording
-
-The app uses the Web Audio API and MediaRecorder to capture audio directly in the browser:
-- Automatic format detection (WebM, Ogg, MP4)
-- Real-time visualizer during recording
-- Auto-stop after 120 seconds
-- Manual stop button for shorter answers
-
-### Local Storage
-
-All audio data is stored locally in the browser using Blob objects:
-- No data is sent to any server
-- Data persists during the session
-- Users can export data as JSON
-- Clear button to reset all data
-
-### Responsive Design
-
-The interface adapts to different screen sizes:
-- Mobile: Single column layout with stacked components
-- Tablet: Two-column layout with adjusted spacing
-- Desktop: Full three-column layout with optimal spacing
+Interviews need HTTPS (or localhost), a camera, a microphone and fullscreen.
+Chrome or Edge on a desktop is recommended. iPhones cannot be used, because their
+browsers do not offer fullscreen to web pages.
 
 ## Troubleshooting
 
-### Microphone Permission Denied
-
-If you see "Microphone permission denied" error:
-1. Check your browser's microphone permissions
-2. Allow microphone access when prompted
-3. Refresh the page and try again
-
-### Audio Not Recording
-
-If audio doesn't record:
-1. Ensure your browser supports MediaRecorder API
-2. Check that your microphone is working
-3. Try a different browser
-4. Clear browser cache and try again
-
-### Build Errors
-
-If you encounter build errors:
-1. Delete `node_modules` folder: `rm -rf node_modules`
-2. Clear pnpm cache: `pnpm store prune`
-3. Reinstall dependencies: `pnpm install`
-4. Restart dev server: `pnpm dev`
-
-## Development Commands
-
-```bash
-# Start development server
-pnpm dev
-
-# Build for production
-pnpm build
-
-# Preview production build
-pnpm preview
-
-# Run type checking
-pnpm typecheck
-
-# Format code
-pnpm format
-
-# Lint code
-pnpm lint
-```
-
-## Future Enhancements
-
-Potential features to add:
-- Server-side storage for interview results
-- User authentication and profiles
-- Interview analytics and scoring
-- Video recording alongside audio
-- Real-time transcription
-- Interview templates and customization
-- Team collaboration features
-- Mobile app version
-
-## License
-
-This project is provided as-is for educational and commercial use.
-
-## Support
-
-For issues, questions, or feature requests, please refer to the project documentation or contact the development team.
-
----
-
-**Version**: 1.0.0  
-**Last Updated**: November 2024
+| Symptom | Cause |
+|---|---|
+| Camera or microphone blocked | Allow both in the browser's site settings and refresh. Progress is kept |
+| "This interview session is not valid or has expired" | More than 6 hours since the start, or the server's signing secret changed. Start again with a new code |
+| `/api/healthz` says `degraded` | Google Sheets is not reachable; the `detail` field says why. Most often the sheet is not shared with the service account |
+| First request takes about a minute | The free Render instance was asleep |

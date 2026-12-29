@@ -39,10 +39,11 @@ pnpm install
 pnpm dev
 ```
 
-Tests (no network or API keys required):
+Tests (no network or API keys required; CI runs both on every push and pull request):
 
 ```bash
 cd backend && pip install -r requirements-dev.txt && pytest
+cd frontend && pnpm typecheck && pnpm test
 ```
 
 ## Documentation

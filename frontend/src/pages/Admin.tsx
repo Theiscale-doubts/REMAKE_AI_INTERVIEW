@@ -36,6 +36,8 @@ interface SessionResult {
   face_lost_seconds: number;
   multiple_faces_count: number;
   movement_events: number;
+  movement_flagged: boolean;
+  multi_face_photo_count: number;
   consent_accepted_at: string;
 }
 
@@ -85,11 +87,56 @@ export default function Admin() {
   const [refreshingResults, setRefreshingResults] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
+  // Multi-face evidence frames per session, fetched on demand: they are
+  // admin-only and too large to ship with every row of the results list.
+  const [evidence, setEvidence] = useState<Record<string, string[] | "loading" | "error">>({});
 
   const expireSession = useCallback((msg: string) => {
     setToken(null);
     setVerifyError(msg);
   }, []);
+
+  const toggleEvidence = async (sessionId: string) => {
+    if (!token) return;
+    const current = evidence[sessionId];
+    if (Array.isArray(current)) {
+      setEvidence(({ [sessionId]: _, ...rest }) => rest);
+      return;
+    }
+    if (current === "loading") return;
+    setEvidence((e) => ({ ...e, [sessionId]: "loading" }));
+    try {
+      const res = await fetch(`${API_BASE_URL}/admin/evidence/${encodeURIComponent(sessionId)}`, {
+        headers: { "X-Admin-Token": token },
+      });
+      if (res.status === 401) {
+        setEvidence(({ [sessionId]: _, ...rest }) => rest);
+        expireSession("Your session expired. Please sign in again.");
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !Array.isArray(data.photos)) throw new Error();
+      setEvidence((e) => ({ ...e, [sessionId]: data.photos }));
+    } catch {
+      setEvidence((e) => ({ ...e, [sessionId]: "error" }));
+    }
+  };
+
+  // Browsers block opening a data: URL in a new tab, so hand the tab a blob:
+  // URL of the same image. Decoded synchronously: Safari blocks window.open
+  // once the click handler has awaited anything.
+  const openFullSize = (src: string) => {
+    try {
+      const [head, b64] = src.split(",", 2);
+      const type = head.slice("data:".length, head.indexOf(";"));
+      const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+      const url = URL.createObjectURL(new Blob([bytes], { type }));
+      window.open(url, "_blank", "noopener");
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    } catch {
+      // A malformed image just doesn't open.
+    }
+  };
 
   const fetchInvites = useCallback(
     async (tok: string) => {
@@ -561,7 +608,9 @@ export default function Admin() {
                               ["Copy attempts", r.copy_attempts],
                               ["Left view", r.face_lost_count],
                               ["Multiple faces", r.multiple_faces_count],
-                              ["Movement", r.movement_events],
+                              // Movement is shown only once flagged; the raw count
+                              // includes ordinary shifts a reviewer should not weigh.
+                              ["Movement flagged", r.movement_flagged ? r.movement_events : 0],
                             ].filter(([, n]) => (n as number) > 0) as [string, number][];
                             const consent = r.consent_accepted_at ? (
                               <span className="text-[10px] font-medium rounded-full border border-acc-emerald/35 bg-acc-emerald/10 px-2 py-0.5 text-acc-emerald">
@@ -576,7 +625,9 @@ export default function Admin() {
                                 </div>
                               );
                             }
+                            const shots = evidence[r.session_id];
                             return (
+                              <>
                               <div className="mt-1.5 flex flex-wrap gap-1.5">
                                 {consent}
                                 {flags.map(([label, n]) => (
@@ -586,9 +637,36 @@ export default function Admin() {
                                   >
                                     {label}: {n}
                                     {label === "Left view" && r.face_lost_seconds > 0 ? ` (${r.face_lost_seconds}s)` : ""}
+                                    {label === "Multiple faces" && r.multi_face_photo_count > 0 ? ` · ${r.multi_face_photo_count} photo${r.multi_face_photo_count > 1 ? "s" : ""}` : ""}
                                   </span>
                                 ))}
                               </div>
+                              {r.multi_face_photo_count > 0 && (
+                                <div className="mt-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleEvidence(r.session_id)}
+                                    className="text-[11px] font-medium text-amber-300 underline underline-offset-2 hover:text-amber-200"
+                                  >
+                                    {Array.isArray(shots) ? "Hide photos" : shots === "loading" ? "Loading photos…" : "View multiple-face photos"}
+                                  </button>
+                                  {shots === "error" && <span className="ml-2 text-[11px] text-[#E05860]">Couldn't load photos.</span>}
+                                  {Array.isArray(shots) && (
+                                    shots.length === 0 ? (
+                                      <p className="mt-1 text-[11px] text-txt-low">No photos stored for this interview.</p>
+                                    ) : (
+                                      <div className="mt-1.5 grid grid-cols-3 gap-1.5 max-w-md">
+                                        {shots.map((src, i) => (
+                                          <button key={i} type="button" title="Open full size" onClick={() => openFullSize(src)}>
+                                            <img src={src} alt={`Multiple faces, capture ${i + 1}`} className="w-full rounded-md border border-amber-500/30 object-cover aspect-[4/3]" />
+                                          </button>
+                                        ))}
+                                      </div>
+                                    )
+                                  )}
+                                </div>
+                              )}
+                              </>
                             );
                           })()}
                         </div>

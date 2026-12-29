@@ -57,6 +57,8 @@ interface InterviewResult {
   faceLostSeconds?: number;
   multipleFacesCount?: number;
   movementEvents?: number;
+  movementFlagged?: boolean;
+  multiFacePhotoCount?: number;
 }
 
 export default function Results({
@@ -117,6 +119,8 @@ export default function Results({
           faceLostSeconds: data.face_lost_seconds || 0,
           multipleFacesCount: data.multiple_faces_count || 0,
           movementEvents: data.movement_events || 0,
+          movementFlagged: !!data.movement_flagged,
+          multiFacePhotoCount: data.multi_face_photo_count || 0,
         });
       } catch (err: any) {
         setError(err.message);
@@ -414,7 +418,8 @@ export default function Results({
     ["Copy attempts blocked", result.copyAttempts ?? 0, `${result.copyAttempts ?? 0}×`],
     ["Left camera view", result.faceLostCount ?? 0, `${result.faceLostCount ?? 0}×${(result.faceLostSeconds ?? 0) > 0 ? ` (${result.faceLostSeconds}s)` : ""}`],
     ["Multiple faces seen", result.multipleFacesCount ?? 0, `${result.multipleFacesCount ?? 0}×`],
-    ["Sudden movement", result.movementEvents ?? 0, `${result.movementEvents ?? 0}×`],
+    // Movement is a flag, not a tally: small shifts are normal and are not counted.
+    ["Excessive movement", result.movementFlagged ? 1 : 0, result.movementFlagged ? `Flagged (${result.movementEvents ?? 0} episodes)` : "Clear"],
   ];
   const anyFlag = flags.some(([, count]) => count > 0);
   const flagRowH = 6;
@@ -623,7 +628,11 @@ export default function Results({
                     count: result.faceLostCount ?? 0,
                   },
                   { label: "Multiple faces seen", value: `${result.multipleFacesCount ?? 0}×`, count: result.multipleFacesCount ?? 0 },
-                  { label: "Sudden movement / out of frame", value: `${result.movementEvents ?? 0}×`, count: result.movementEvents ?? 0 },
+                  {
+                    label: "Excessive movement",
+                    value: result.movementFlagged ? `Flagged (${result.movementEvents ?? 0} episodes)` : "Clear",
+                    count: result.movementFlagged ? 1 : 0,
+                  },
                 ];
                 const anyFlag = flags.some((f) => (f.count ?? 0) > 0);
                 return (
@@ -642,6 +651,11 @@ export default function Results({
                         </li>
                       ))}
                     </ul>
+                    {(result.multiFacePhotoCount ?? 0) > 0 && (
+                      <p className="mt-2.5 text-[11px] text-amber-200/80">
+                        {result.multiFacePhotoCount} photo{result.multiFacePhotoCount === 1 ? "" : "s"} captured when multiple faces were seen, available to the hiring team.
+                      </p>
+                    )}
                   </div>
                 );
               })()}

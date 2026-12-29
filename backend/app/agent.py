@@ -121,18 +121,42 @@ PERFORMANCE_FLOOR = -3
 # obvious non-answer case directly from the raw message instead of trusting
 # the model's self-report for it — same phrases the evaluation prompt already
 # treats as disengagement (see the SKIPPED/REFUSED guideline in main.py).
-_NON_ANSWER_PHRASES = {
-    "i don't know", "i dont know", "not sure", "skip", "skip this",
-    "skip this question", "pass", "no idea", "i have no idea",
-    "not familiar", "i don't know how to answer", "i dont know how to answer",
-    "haven't learned that", "i haven't learned that", "i don't know that",
-}
+#
+# A phrase alone is not enough: "I'm not sure of the exact name, but bagging
+# reduces variance by..." is an answer. The message counts as a non-answer only
+# when next to nothing is left once the phrase and filler words are removed.
+_NON_ANSWER_RE = re.compile(
+    r"\b(?:i )?(?:really |honestly |just )?(?:"
+    r"(?:do not|don't|dont) (?:really |actually )?(?:know|remember)"
+    r"|(?:have not|haven't|havent) (?:learned|learnt|studied|covered)"
+    r"|not (?:really |too |very |so )?(?:sure|familiar)"
+    r"|(?:have )?no (?:idea|clue)"
+    r")\b"
+)
+# Also ordinary words ("skip connections", "a forward pass"), so these count
+# only when the message says nothing else at all.
+_SKIP_RE = re.compile(r"\b(?:skip|pass)\b")
+_FILLER_WORDS = frozenset("""
+    a about actually again all am an and answer any anything are as at be but can cannot can't come could
+    do for from go had have hmm how i i'd i'll i'm i've is it it's just know let let's like maybe me move
+    moving my next no now of oh ok okay on one please question really right say so sorry sure thank thanks
+    that that's the then there this to topic uh uhh um umm unfortunately want we well what will with
+    would yeah yes you
+""".split())
+_MAX_LEFTOVER_WORDS = 3
+
 
 def _looks_like_non_answer(message: str) -> bool:
-    cleaned = message.strip().lower().rstrip(".!? ")
-    if len(cleaned) < 12:
+    text = message.strip().lower().replace("\u2019", "'")
+    if len(text.rstrip(".!? ")) < 12:
         return True
-    return any(phrase in cleaned for phrase in _NON_ANSWER_PHRASES)
+
+    def leftover(pattern) -> int:
+        return sum(w not in _FILLER_WORDS for w in re.findall(r"[\w']+", pattern.sub(" ", text)))
+
+    if _NON_ANSWER_RE.search(text) and leftover(_NON_ANSWER_RE) <= _MAX_LEFTOVER_WORDS:
+        return True
+    return bool(_SKIP_RE.search(text)) and leftover(_SKIP_RE) == 0
 
 # ── Session state ─────────────────────────────────────────────────────────
 # All per-session interview state lives in ONE record per session, evicted on a
@@ -171,6 +195,13 @@ class SessionState:
     # the model mislabelled or omitted a line.
     required_covered: dict = field(default_factory=dict)
     last_seen: float = field(default_factory=time.time)
+    # One turn at a time: a client that timed out retries while its first
+    # request may still be running.
+    turn_lock: threading.Lock = field(default_factory=threading.Lock)
+    # The last answered question and the reply to it, so that retry gets the
+    # same reply instead of advancing the interview a second time.
+    last_question_number: Optional[int] = None
+    last_response: Optional[dict] = None
 
 
 _sessions: Dict[str, SessionState] = {}
@@ -222,6 +253,13 @@ def end_session(session_id: str) -> None:
     """
     with _sessions_lock:
         _sessions.pop(session_id, None)
+
+
+def interview_in_progress(session_id: str, answered: int) -> bool:
+    """True while a live session still has questions left to answer."""
+    with _sessions_lock:
+        state = _sessions.get(session_id)
+        return state is not None and answered < state.total_questions
 
 
 def session_count() -> int:
@@ -697,6 +735,12 @@ class NoLLMProviderError(RuntimeError):
     """Raised when no LLM provider is configured — surfaced by the API as 503."""
 
 
+def _strip_control_lines(text: str) -> str:
+    """Remove the QUALITY:/TOPIC: lines the candidate must never see, including
+    a malformed one with no value, which the model occasionally emits."""
+    return re.sub(r"\n?\s*(?:QUALITY|TOPIC):.*$", "", text or "", flags=re.MULTILINE | re.IGNORECASE).strip()
+
+
 def safe_invoke_agent(payload, session_id):
     """Invoke the first provider that succeeds, falling through on failure.
 
@@ -712,10 +756,18 @@ def safe_invoke_agent(payload, session_id):
         )
 
     last_error: Exception | None = None
+    history = _get_or_create_session(session_id, None).history
+    before = list(history.messages)
     for name, chain in _PROVIDERS:
         try:
-            return chain.invoke(payload, config={"configurable": {"session_id": session_id}})
+            result = chain.invoke(payload, config={"configurable": {"session_id": session_id}})
+            # A reply with no question in it is as useless as an error.
+            if not _strip_control_lines(result.content):
+                raise ValueError("empty reply")
+            return result
         except Exception as exc:
+            # Otherwise the next attempt would see this exchange twice.
+            history.messages = list(before)
             last_error = exc
             log.warning("LLM provider %s failed (%s): %s", name, type(exc).__name__, exc)
 
@@ -762,11 +814,31 @@ def _normalize_domain(domain: str) -> str:
         return DEFAULT_DOMAIN
     return resolved
 
-def run_agent_turn(message: str, session_id: str, domain: str | None = None, name: str | None = None):
+def run_agent_turn(message: str, session_id: str, domain: str | None = None, name: str | None = None,
+                   question_number: int | None = None):
+    """Take the answer to `question_number` and return the next question.
+
+    Repeating a question number returns the reply already given for it. Without
+    one (an older client), every call counts as a new answer.
+    """
     # One record per session, created on first turn and evicted on a TTL. A
     # request arriving without a domain still gets a valid (fallback) one and
     # initialized counters rather than failing on the first turn.
     state = _get_or_create_session(session_id, domain)
+    with state.turn_lock:
+        if question_number is not None and question_number == state.last_question_number:
+            log.info("session=%s repeated turn for question %d", session_id, question_number)
+            return state.last_response
+        response = _take_turn(state, message, session_id, name)
+        state.last_question_number = question_number
+        state.last_response = response
+        return response
+
+
+def _take_turn(state: SessionState, message: str, session_id: str, name: str | None) -> dict:
+    # Interview progress on `state` changes only after the LLM call succeeds, so
+    # a failed turn can be retried without skipping a question or using up a
+    # required topic nobody was asked about.
 
     # The typed name is authoritative over anything the model might infer from
     # the transcribed "introduce yourself" answer — speech-to-text frequently
@@ -776,8 +848,7 @@ def run_agent_turn(message: str, session_id: str, domain: str | None = None, nam
 
     domain_text = state.domain
 
-    state.question_count += 1
-    current_q = state.question_count
+    current_q = state.question_count + 1
 
     # Get domain-specific context
     domain_info = DOMAIN_QUESTIONS[domain_text]
@@ -846,7 +917,6 @@ def run_agent_turn(message: str, session_id: str, domain: str | None = None, nam
         )
         if going_well:
             decided_total = min(MAX_QUESTIONS, decided_total + 1)
-    state.total_questions = decided_total
 
     # ── Required Python/SQL quota ─────────────────────────────────────────
     # The question about to be generated (Q1 is hardcoded on the frontend, so
@@ -877,8 +947,6 @@ def run_agent_turn(message: str, session_id: str, domain: str | None = None, nam
                     break
 
     if forced_topic:
-        # Credit it here rather than trusting the returned TOPIC line.
-        state.required_covered[forced_tag] = state.required_covered.get(forced_tag, 0) + 1
         domain_context += (
             f"\n\nMANDATORY TOPIC FOR THIS QUESTION — this overrides the topic list above.\n"
             f"Ask exactly one {forced_tag} question on: {forced_topic}\n"
@@ -923,7 +991,12 @@ def run_agent_turn(message: str, session_id: str, domain: str | None = None, nam
     session_id=session_id
     )
 
-    
+    state.question_count = current_q
+    state.total_questions = decided_total
+    if forced_tag:
+        # Credited here rather than trusting the returned TOPIC line.
+        state.required_covered[forced_tag] = state.required_covered.get(forced_tag, 0) + 1
+
     response_text = result.content
 
     # Adaptive difficulty: the model judges the quality of the answer it just
@@ -934,11 +1007,6 @@ def run_agent_turn(message: str, session_id: str, domain: str | None = None, nam
         quality = quality_match.group(1).upper()
     else:
         quality = "ADEQUATE"  # model omitted the line, or wrote it malformed — hold difficulty steady
-    # Always strip any QUALITY:-prefixed line from the candidate view, even a
-    # malformed one with no value — at temperature 0.9 the model occasionally
-    # emits a bare "QUALITY:" and stops instead of following through with the
-    # word, which would otherwise leak into the candidate-facing text.
-    response_text = re.sub(r"\n?\s*QUALITY:.*$", "", response_text, flags=re.MULTILINE | re.IGNORECASE).strip()
 
     state.last_quality = quality
 
@@ -975,10 +1043,7 @@ def run_agent_turn(message: str, session_id: str, domain: str | None = None, nam
         chosen_topic = topic_match.group(1).split("(")[0].strip()
         if chosen_topic and chosen_topic not in covered:
             state.topics_covered.append(chosen_topic)
-    # Always strip a TOPIC:-prefixed line from the candidate view, matching
-    # the same defensive handling as QUALITY: above, even if it had no usable
-    # value (falls through to the keyword heuristic below in that case).
-    response_text = re.sub(r"\n?\s*TOPIC:.*$", "", response_text, flags=re.MULTILINE | re.IGNORECASE).strip()
+    response_text = _strip_control_lines(response_text)
     if not topic_match:
         # Fallback: keyword heuristic if the model omitted the TOPIC line
         lowered = response_text.lower()

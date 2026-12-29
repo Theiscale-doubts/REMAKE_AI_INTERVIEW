@@ -67,7 +67,42 @@ def _qa_headers(pairs: int = MAX_QA_PAIRS) -> list:
 # that matters — a bare "true" proves nothing about which version they saw or
 # when. Empty means the interview predates consent capture, not that consent
 # was refused: the UI cannot start an interview without it.
-CSV_HEADERS = BASE_HEADERS + _qa_headers() + ["CopyAttempts", "ConsentAcceptedAt"]
+#
+# MovementFlag and the MultiFacePhoto columns are tail-appended for the same
+# reason. MovementFlag is YES/NO rather than a raw count: head movement is
+# normal while speaking, so a reviewer should see "was this excessive?", not a
+# number that invites reading meaning into two small shifts. The raw count stays
+# in MovementEvents for anyone who wants it. Each MultiFacePhoto cell holds one
+# evidence frame (face boxes drawn on) captured when a second face appeared.
+MAX_MULTI_FACE_PHOTOS = 3
+
+# Google Sheets rejects a whole row write if any one cell is over 50,000
+# characters, so an oversized image would keep the entire interview off the
+# sheet. Images over this size are left out of the row (the in-memory report
+# still has them) rather than put the answers at risk.
+SHEET_CELL_IMAGE_LIMIT = 45_000
+# Feedback is the written evaluation the score came with. Keeping it next to the
+# score means a result opened after a restart is shown as it was, not re-scored.
+FEEDBACK_CHAR_LIMIT = 45_000
+MULTI_FACE_PHOTO_HEADERS = [f"MultiFacePhoto{i}" for i in range(1, MAX_MULTI_FACE_PHOTOS + 1)]
+CSV_HEADERS = (BASE_HEADERS + _qa_headers() + ["CopyAttempts", "ConsentAcceptedAt", "MovementFlag"]
+               + MULTI_FACE_PHOTO_HEADERS + ["Feedback"])
+
+# Sustained movement episodes (the frontend already ignores small shifts and
+# brief glances) needed before movement is raised as a flag. One or two
+# re-seats in a 20-minute interview is ordinary; three or more is a pattern.
+MOVEMENT_FLAG_THRESHOLD = 3
+
+
+def movement_flagged(movement_events) -> bool:
+    return _to_int(movement_events) >= MOVEMENT_FLAG_THRESHOLD
+
+
+def stored_movement_flag(value) -> bool:
+    """Read a recorded MovementFlag. Interviews from before the flag existed
+    have none and read as not flagged: their MovementEvents were counted by
+    the old, much noisier detector and are not evidence of excessive movement."""
+    return str(value or "").strip().upper() == "YES"
 
 # The CSV is now read-modify-write (a row is updated in place as each answer
 # arrives) rather than append-only, so concurrent /api/save calls from two
@@ -104,6 +139,9 @@ SHEET_NAME = os.getenv("SHEET_NAME", "Interview")
 
 def _get_sheet(username=None):
     client = gspread.authorize(_creds)
+    # restore_session reads the sheet while a candidate waits, so a hung
+    # connection has to fail rather than block forever.
+    client.set_timeout(20)
     return client.open(username or SHEET_NAME).sheet1
 
 
@@ -197,6 +235,7 @@ def _blank_row(session_id: str) -> dict:
     for key in ("TabSwitches", "CopyAttempts", "FaceLostCount", "FaceLostSeconds",
                 "MultipleFacesCount", "MovementEvents"):
         row[key] = "0"
+    row["MovementFlag"] = "NO"
     return row
 
 
@@ -220,6 +259,20 @@ def _build_all_questions(row: dict) -> str:
     return _sheet_safe(joined[:45_000])
 
 
+def _add_multi_face_photos(row: dict, photos) -> bool:
+    """Fill empty evidence slots in order, skipping frames already stored (a
+    retried save resends them). Never overwrites — the first frames of an
+    incident are the evidence that matters. Returns whether anything changed."""
+    changed = False
+    for photo in photos or []:
+        slots = [row.get(h) or "" for h in MULTI_FACE_PHOTO_HEADERS]
+        if not photo or len(photo) > SHEET_CELL_IMAGE_LIMIT or photo in slots or "" not in slots:
+            continue
+        row[MULTI_FACE_PHOTO_HEADERS[slots.index("")]] = photo
+        changed = True
+    return changed
+
+
 def _apply_answer(row: dict, question: str, answer: str, **meta) -> dict:
     """Fold one Q/A exchange plus the latest metadata into a session's row."""
     try:
@@ -233,6 +286,8 @@ def _apply_answer(row: dict, question: str, answer: str, **meta) -> dict:
         row[f"A{slot}"] = _sheet_safe(answer or "")
         row["QuestionsAnswered"] = str(slot)
         row["AllQuestions"] = _build_all_questions(row)
+        # Any evaluation on the row was made before this answer existed.
+        row["Score"] = row["Feedback"] = ""
     else:
         # Unreachable for real interviews (capped at 15 questions); log rather
         # than silently dropping the answer if the cap is ever raised.
@@ -258,10 +313,14 @@ def _apply_answer(row: dict, question: str, answer: str, **meta) -> dict:
         except (TypeError, ValueError):
             continue
         row[key] = str(max(incoming, current))
+    row["MovementFlag"] = "YES" if movement_flagged(row.get("MovementEvents")) else "NO"
+
+    _add_multi_face_photos(row, meta.get("multi_face_photos"))
 
     # The snapshot is captured once; never overwrite one already stored.
-    if meta.get("photo") and not row.get("Photo"):
-        row["Photo"] = meta["photo"]
+    photo = meta.get("photo")
+    if photo and len(photo) <= SHEET_CELL_IMAGE_LIMIT and not row.get("Photo"):
+        row["Photo"] = photo
 
     # Consent is a point-in-time fact: record the first timestamp reported and
     # never let a later save move it, so the stored value stays the moment the
@@ -286,7 +345,11 @@ def _archive_if_stale(csv_path: str) -> None:
             first_row = next(csv.reader(f))
         except StopIteration:
             return
-    if first_row != CSV_HEADERS:
+    # New columns are only ever appended, so a header that is a prefix of the
+    # current one is the same layout minus the new tail — DictReader fills the
+    # missing cells as empty and the next write adds them. Archiving it would
+    # hide in-progress interviews from the local log for no reason.
+    if first_row != CSV_HEADERS[:len(first_row)]:
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         bak = f"{csv_path}.{stamp}.bak"
         shutil.move(csv_path, bak)
@@ -324,6 +387,110 @@ def _upsert_csv(session_id: str, question: str, answer: str, **meta) -> dict:
         _apply_answer(target, question, answer, **meta)
         _write_csv_rows(path, rows)
         return dict(target)
+
+
+# ── Recovery after a restart ──────────────────────────────────────────────
+# Every sheet write replaces the session's whole row with the local one. On an
+# ephemeral host a restart wipes the local copy, so the next answer would start
+# a blank row and erase every earlier answer from the sheet. A session is listed
+# here once its local row is known to contain everything the sheet has: either
+# it began in this process, or its sheet row has been read back.
+_complete_sessions: set = set()
+_complete_lock = threading.Lock()
+_MAX_COMPLETE_SESSIONS = 10_000
+
+
+def mark_session_complete(session_id: str) -> None:
+    with _complete_lock:
+        # Forgetting is safe: it only costs one extra sheet read per session.
+        if len(_complete_sessions) >= _MAX_COMPLETE_SESSIONS:
+            _complete_sessions.clear()
+        _complete_sessions.add(session_id)
+
+
+def _is_local_row_complete(session_id: str) -> bool:
+    with _complete_lock:
+        return session_id in _complete_sessions
+
+
+def _qa_pairs(row: dict) -> list:
+    count = min(_to_int(row.get("QuestionsAnswered")), MAX_QA_PAIRS)
+    return [(row.get(f"Q{i}") or "", row.get(f"A{i}") or "") for i in range(1, count + 1)]
+
+
+def _merge_pairs(stored: list, local: list) -> list:
+    """Stored answers followed by the local ones the sheet does not have yet."""
+    n = len(local)
+    if any(stored[i:i + n] == local for i in range(len(stored) - n + 1)):
+        return stored
+    # The local list may begin with answers that already reached the sheet.
+    overlap = next(k for k in range(min(len(stored), n), -1, -1)
+                   if stored[len(stored) - k:] == local[:k])
+    return stored + local[overlap:]
+
+
+def _merge_rows(stored: dict, local: dict) -> dict:
+    """Combine a session's sheet row with a local row that may have started
+    over after a restart, losing nothing from either."""
+    stored_qa, local_qa = _qa_pairs(stored), _qa_pairs(local)
+    pairs = _merge_pairs(stored_qa, local_qa)[:MAX_QA_PAIRS]
+
+    row = {h: local.get(h) or stored.get(h) or "" for h in CSV_HEADERS}
+    for h in ("StartedAt", "ConsentAcceptedAt", "Photo"):   # the first value recorded wins
+        row[h] = stored.get(h) or local.get(h) or ""
+    for h in ("TabSwitches", "CopyAttempts", "FaceLostCount", "FaceLostSeconds",
+              "MultipleFacesCount", "MovementEvents"):
+        row[h] = str(max(_to_int(stored.get(h)), _to_int(local.get(h))))
+    if stored_movement_flag(stored.get("MovementFlag")):
+        row["MovementFlag"] = "YES"
+    for h in MULTI_FACE_PHOTO_HEADERS:
+        row[h] = stored.get(h) or ""
+    _add_multi_face_photos(row, multi_face_photos(local))
+
+    for i in range(1, MAX_QA_PAIRS + 1):
+        row[f"Q{i}"], row[f"A{i}"] = pairs[i - 1] if i <= len(pairs) else ("", "")
+    row["QuestionsAnswered"] = str(len(pairs))
+    row["AllQuestions"] = _build_all_questions(row)
+    # An evaluation only holds for the exact set of answers it was made from,
+    # and its score and feedback belong together.
+    row["Score"] = row["Feedback"] = ""
+    for source, qa in ((local, local_qa), (stored, stored_qa)):
+        if source.get("Score") and qa == pairs:
+            row["Score"], row["Feedback"] = source["Score"], source.get("Feedback") or ""
+            break
+    return row
+
+
+def restore_session(session_id: str) -> dict | None:
+    """Bring a session's sheet row back into the local log after a restart.
+
+    Returns the full row if the sheet had one, or None if there was nothing to
+    restore. Raises if the sheet cannot be read; the session then stays
+    unconfirmed, so writes keep merging and the next call tries again.
+    """
+    if _creds is None or not (session_id or "").strip() or _is_local_row_complete(session_id):
+        return None
+    sheet = _get_sheet()
+    idx = _sheet_row_index(sheet, session_id)
+    if idx is None:
+        mark_session_complete(session_id)
+        return None
+    headers = [h.strip() for h in sheet.row_values(1)]
+    stored = dict(zip(headers, sheet.row_values(idx)))
+
+    path = _csv_file()
+    with _csv_lock:
+        _archive_if_stale(path)
+        rows = _read_csv_rows(path)
+        pos = next((i for i, r in enumerate(rows) if r.get("Session_id") == session_id), None)
+        if pos is None:
+            row = {h: stored.get(h, "") for h in CSV_HEADERS}
+            rows.append(row)
+        else:
+            row = rows[pos] = _merge_rows(stored, rows[pos])
+        _write_csv_rows(path, rows)
+        mark_session_complete(session_id)
+    return dict(row)
 
 
 def _sheet_row_index(sheet, session_id: str) -> int | None:
@@ -400,7 +567,7 @@ def _ensure_sheet_headers(sheet) -> None:
     print(f"Sheet header updated to current schema ({len(CSV_HEADERS)} columns).")
 
 
-def _sync_sheet_now(row: dict, username="Interview") -> str:
+def _sync_sheet_now(row: dict, username: str | None = None) -> str:
     """Mirror one session's row into Google Sheets, updating in place.
 
     Synchronous and single-attempt. Callers on the request path should use
@@ -417,10 +584,14 @@ def _sync_sheet_now(row: dict, username="Interview") -> str:
     try:
         sheet = _get_sheet(username)
         _ensure_sheet_headers(sheet)
-        values = [row.get(h, "") for h in CSV_HEADERS]
         idx = _sheet_row_index(sheet, row.get("Session_id", ""))
         if idx is None:
             idx = _next_free_row(sheet)
+        elif not _is_local_row_complete(row["Session_id"]):
+            # restore_session has not succeeded for this session, so the sheet
+            # may hold answers this row lacks. Merge instead of overwriting.
+            row = _merge_rows(dict(zip(CSV_HEADERS, sheet.row_values(idx))), row)
+        values = [row.get(h, "") for h in CSV_HEADERS]
         _write_row(sheet, idx, values)
         _sheets_status.update(reachable=True, detail="last write succeeded")
         return "data stored"
@@ -433,7 +604,7 @@ def _sync_sheet_now(row: dict, username="Interview") -> str:
         return f"Failed to Add values: {str(e)}"
 
 
-def _sync_sheet(row: dict, username="Interview") -> str:
+def _sync_sheet(row: dict) -> str:
     """Queue this session's row for the durable sheet and return immediately.
 
     Deliberately off the request path: a Sheets call is 300-800ms on a good day
@@ -589,6 +760,7 @@ def save_qa_tool(
     photo: str | None = None,
     copy_attempts: int | None = None,
     consent_accepted_at: str | None = None,
+    multi_face_photos: list | None = None,
 ) -> str:
     """Record one Q/A exchange onto this session's single row."""
     row = _upsert_csv(
@@ -600,12 +772,42 @@ def save_qa_tool(
         multiple_faces_count=multiple_faces_count,
         movement_events=movement_events, photo=photo,
         consent_accepted_at=consent_accepted_at,
+        multi_face_photos=multi_face_photos,
     )
     return _sync_sheet(row)
 
 
-def record_score(session_id: str, score) -> str:
-    """Write the final score onto the session's existing row.
+def attach_multi_face_photos(session_id: str, photos: list) -> str:
+    """Store evidence frames on an existing row without recording an answer.
+
+    For a save the server treats as a duplicate: the answer is already stored,
+    but a manual resubmit can carry frames captured since, and the client drops
+    them from its queue once the save reports success.
+    """
+    path = _csv_file()
+    with _csv_lock:
+        rows = _read_csv_rows(path)
+        target = next((r for r in rows if r.get("Session_id") == session_id), None)
+        if target is None or not _add_multi_face_photos(target, photos):
+            return "no new evidence to record."
+        target["UpdatedAt"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        _write_csv_rows(path, rows)
+        row = dict(target)
+    return _sync_sheet(row)
+
+
+def recorded_evaluation(session_id: str, answered: int) -> tuple[float | None, str]:
+    """The (score, feedback) on record for an interview of `answered` answers.
+    Interviews scored before feedback was stored have a score and no feedback."""
+    with _csv_lock:
+        row = next((r for r in _read_csv_rows(_csv_file()) if r.get("Session_id") == session_id), None)
+    if row is None or _to_int(row.get("QuestionsAnswered")) != min(answered, MAX_QA_PAIRS):
+        return None, ""
+    return _to_float(row.get("Score")), _unescape(row.get("Feedback") or "")
+
+
+def record_score(session_id: str, score, answered: int, feedback: str = "") -> str:
+    """Write the evaluation of an interview of `answered` answers onto its row.
 
     The score only exists once the interview is over and the evaluation has
     run, so it is filled in after the fact rather than at answer time.
@@ -616,7 +818,15 @@ def record_score(session_id: str, score) -> str:
         target = next((r for r in rows if r.get("Session_id") == session_id), None)
         if target is None:
             return "session not found in log — score not recorded."
-        target["Score"] = str(score)
+        if _to_int(target.get("QuestionsAnswered")) != min(answered, MAX_QA_PAIRS):
+            return "more answers arrived since this score was computed — not recorded."
+        # _apply_answer clears the score, so one that is present already covers
+        # these answers. Keep it: re-evaluating an old interview after a restart
+        # must not change the recorded result.
+        if target.get("Score") and (target.get("Feedback") or not feedback):
+            return "score already recorded."
+        target["Score"] = target.get("Score") or str(score)
+        target["Feedback"] = _sheet_safe(feedback[:FEEDBACK_CHAR_LIMIT])
         target["UpdatedAt"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         _write_csv_rows(path, rows)
         row = dict(target)
@@ -636,6 +846,7 @@ def _row_to_qa_list(row: dict) -> list:
     shared = {k: row.get(k, "") for k in (
         "Session_id", "Name", "Email", "Role", "TabSwitches", "CopyAttempts",
         "FaceLostCount", "FaceLostSeconds", "MultipleFacesCount", "MovementEvents",
+        "MovementFlag",
     )}
 
     entries = []
@@ -648,7 +859,28 @@ def _row_to_qa_list(row: dict) -> list:
         entry["Answer"] = answer
         # The report reads the snapshot off the first entry only.
         entry["Photo"] = row.get("Photo", "") if not entries else ""
+        entry["MultiFacePhotoCount"] = len(multi_face_photos(row)) if not entries else 0
         entries.append(entry)
+    return entries
+
+
+def multi_face_photos(row: dict) -> list:
+    return [p for p in (row.get(h) or "" for h in MULTI_FACE_PHOTO_HEADERS) if p]
+
+
+def _unescape(value: str) -> str:
+    """Undo _sheet_safe."""
+    return value[1:] if value[:1] == "'" and value[1:2] in ("=", "+", "-", "@", "\t", "\r") else value
+
+
+def row_to_session_entries(row: dict) -> list:
+    """A restored row in the shape the API keeps sessions in memory."""
+    entries = _row_to_qa_list(row)
+    for entry in entries:
+        for key in ("Question", "Answer", "Name", "Email", "Role"):
+            entry[key] = _unescape(entry[key])
+    if entries:
+        entries[0]["MultiFacePhotos"] = multi_face_photos(row)
     return entries
 
 
@@ -780,9 +1012,23 @@ def session_summary(row: dict) -> dict:
         "face_lost_seconds": _to_int(row.get("FaceLostSeconds")),
         "multiple_faces_count": _to_int(row.get("MultipleFacesCount")),
         "movement_events": _to_int(row.get("MovementEvents")),
+        "movement_flagged": stored_movement_flag(row.get("MovementFlag")),
+        "multi_face_photo_count": len(multi_face_photos(row)),
         # Evidence that this candidate agreed to recording, and when.
         "consent_accepted_at": (row.get("ConsentAcceptedAt") or "").strip(),
     }
+
+
+def session_multi_face_photos(session_id: str) -> list:
+    """Evidence frames for one session from the durable store. Admin-only:
+    they can show people other than the candidate.
+
+    Cached read only. A forced read is a full spreadsheet fetch against a
+    shared quota, and it is never needed here: the admin reaches this from the
+    results list, which was itself built from these cached rows."""
+    row = next((r for r in get_all_rows()
+                if (r.get("Session_id") or "").strip() == session_id), None)
+    return multi_face_photos(row) if row is not None else []
 
 
 def search_sessions(query: str = "", limit: int = 50, offset: int = 0, force: bool = False) -> dict:

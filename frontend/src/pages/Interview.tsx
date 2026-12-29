@@ -27,32 +27,49 @@ import PoweredByIScale from "@/components/PoweredByIScale";
 import SiteFooter from "@/components/SiteFooter";
 import { ROLES, DEFAULT_ROLE, roleLabel } from "@/roles";
 import { apiFetch, friendlyMessage } from "@/lib/api";
+import {
+  PROCTOR,
+  type Face,
+  confirmFaces,
+  createFaceRecheck,
+  newProctorTracker,
+  trackProctorFrame,
+  ongoingAbsenceSeconds,
+  captureEvidenceFrame,
+} from "@/lib/proctoring";
+import { type InterviewProgress, clearInterview, loadInterview, saveInterview } from "@/lib/interviewSession";
 const API_BASE_URL = `${(import.meta.env.VITE_API_URL || "http://127.0.0.1:8000").replace(/\/$/, "")}/api`;
 // Matches backend/agent.py's MIN_QUESTIONS/MAX_QUESTIONS — the actual
 // per-session total is decided server-side and reported on every /api/chat
 // response; these two are only used for display before that's known yet.
 const MIN_QUESTIONS = 9;
 const MAX_QUESTIONS = 15;
+// One answer stops recording by itself after this long.
+const MAX_RECORDING_SECONDS = 120;
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPod|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 const FULLSCREEN_SHORTCUT = IS_MAC ? "Control + Command + F" : "F11";
 
 export default function VoxHireApp() {
   const [, setLocation] = useLocation();
-  const [showInterview, setShowInterview] = useState(false);
-  const [userDetails, setUserDetails] = useState({
-    name: "",
-    email: "",
-    photo: null as string | null,
-    role: DEFAULT_ROLE,
-  });
-  const [sessionId, setSessionId] = useState("");
+  // An interview that was in progress when the page was refreshed.
+  const [resumed, setResumed] = useState(loadInterview);
+  const [showInterview, setShowInterview] = useState(!!resumed);
+  const [userDetails, setUserDetails] = useState(
+    resumed?.user ?? {
+      name: "",
+      email: "",
+      photo: null as string | null,
+      role: DEFAULT_ROLE,
+    },
+  );
+  const [sessionId, setSessionId] = useState(resumed?.sessionId ?? "");
   const [inviteCode, setInviteCode] = useState("");
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
   // Recorded the moment the candidate ticks the consent box, and held here
   // rather than in SetupPage because that component unmounts once the
   // interview starts — and the timestamp has to outlive it to be saved.
-  const [consentAcceptedAt, setConsentAcceptedAt] = useState<string | null>(null);
+  const [consentAcceptedAt, setConsentAcceptedAt] = useState<string | null>(resumed?.consentAcceptedAt ?? null);
 
   const startNewSession = async () => {
     setStarting(true);
@@ -95,11 +112,16 @@ export default function VoxHireApp() {
         role={userDetails.role}
         sessionId={sessionId}
         consentAcceptedAt={consentAcceptedAt}
+        resume={resumed?.progress ?? null}
         onBack={() => {
+          clearInterview();
+          setResumed(null);
+          setConsentAcceptedAt(null);
           setShowInterview(false);
           setSessionId("");
         }}
         onFinishInterview={(finalSessionId) => {
+          clearInterview();
           setLocation(`/results/${finalSessionId}`);
         }}
       />
@@ -369,7 +391,7 @@ function SetupPage({
                   { icon: ListChecks, label: "Questions", value: `${MIN_QUESTIONS}-${MAX_QUESTIONS} adaptive` },
                   { icon: Clock, label: "Duration", value: "≈ 15–20 min" },
                   { icon: Volume2, label: "AI interviewer", value: "Speaks aloud" },
-                  { icon: Mic, label: "Your answers", value: "Voice, transcribed" },
+                  { icon: Mic, label: "Your answers", value: `Voice, up to ${MAX_RECORDING_SECONDS / 60} min each` },
                 ].map(({ icon: Icon, label, value }) => (
                   <div key={label} className="rounded-xl border border-hairline bg-bg-2 p-4">
                     <Icon className="h-[15px] w-[15px] text-txt-low mb-2.5" />
@@ -480,6 +502,7 @@ function InterviewPage({
   role,
   sessionId,
   consentAcceptedAt,
+  resume,
   onBack,
   onFinishInterview
 }: {
@@ -489,23 +512,25 @@ function InterviewPage({
   role: string;
   sessionId: string;
   consentAcceptedAt: string | null;
+  resume: InterviewProgress | null;
   onBack: () => void;
   onFinishInterview: (sessionId: string) => void;
 }) {
-  const [currentQuestion, setCurrentQuestion] = useState("");
+  const [currentQuestion, setCurrentQuestion] = useState(resume?.currentQuestion ?? "Introduce yourself.");
   const [isRecording, setIsRecording] = useState(false);
-  const [transcript, setTranscript] = useState("");
+  const [transcript, setTranscript] = useState(resume?.transcript ?? "");
   const [isProcessing, setIsProcessing] = useState(false);
-  const [statusText, setStatusText] = useState("Ready");
+  const [statusText, setStatusText] = useState(resume?.transcript ? "Your answer was kept — review and submit." : "Ready");
   const [totalSeconds, setTotalSeconds] = useState(0);
-  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [elapsedSeconds, setElapsedSeconds] = useState(resume?.elapsedSeconds ?? 0);
   const [submitted, setSubmitted] = useState(false);
-  const [interviewComplete, setInterviewComplete] = useState(false);
-  const [questionCount, setQuestionCount] = useState(0);
+  const [interviewComplete, setInterviewComplete] = useState(resume?.interviewComplete ?? false);
+  const [confirmingExit, setConfirmingExit] = useState(false);
+  const [questionCount, setQuestionCount] = useState(resume?.questionCount ?? 0);
   // Starts at the guaranteed minimum; the backend can raise this (up to a
   // hard cap) after each answer if the interview is going well, and reports
   // the current decided value on every /api/chat response.
-  const [totalQuestions, setTotalQuestions] = useState(9);
+  const [totalQuestions, setTotalQuestions] = useState(resume?.totalQuestions ?? MIN_QUESTIONS);
   const [isSpeaking, setIsSpeaking] = useState(false);
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -513,14 +538,15 @@ function InterviewPage({
   const intervalIdRef = useRef<number | null>(null);
   const elapsedIntervalRef = useRef<number | null>(null);
   const isRecordingRef = useRef(false);
+  const recordingLimitRef = useRef<number | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   // Interview-time webcam snapshot: captured once, sent once with the first save.
   const capturedPhotoRef = useRef<string | null>(null);
-  const photoSentRef = useRef(false);
+  const photoSentRef = useRef(resume?.photoSent ?? false);
   // True once THIS turn's answer is safely stored server-side. Latches the
   // save step so pressing Submit again after a failed next-question fetch
   // retries only what actually failed.
-  const answerSavedRef = useRef(false);
+  const answerSavedRef = useRef(resume?.answerSaved ?? false);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const levelIntervalRef = useRef<number | null>(null);
   const peakLevelRef = useRef(0);
@@ -528,31 +554,84 @@ function InterviewPage({
 
   const [cameraStream, setCameraStream] = useState<MediaStream | null>(null);
   const [cameraError, setCameraError] = useState<string | null>(null);
-  const [tabSwitches, setTabSwitches] = useState(0);
+  const [tabSwitches, setTabSwitches] = useState(resume?.tabSwitches ?? 0);
   // Kept separate from tabSwitches: leaving the interview and trying to copy
   // the question are different behaviours, and a reviewer needs to tell them
   // apart rather than read one merged number.
-  const [copyAttempts, setCopyAttempts] = useState(0);
+  const [copyAttempts, setCopyAttempts] = useState(resume?.copyAttempts ?? 0);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(() => !!document.fullscreenElement);
   const [faceStatus, setFaceStatus] = useState<"loading" | "detected" | "none" | "unavailable">("loading");
   const faceDetectorRef = useRef<{ close: () => void } | null>(null);
-  const [proctorStats, setProctorStats] = useState({
+  const [proctorStats, setProctorStats] = useState(resume?.proctorStats ?? {
     faceLostCount: 0,
     faceLostSeconds: 0,
     multipleFacesCount: 0,
     movementEvents: 0,
   });
-  // Transition tracking between detection frames (refs to avoid re-render churn)
-  const proctorRef = useRef({
-    lastFaceCount: -1,
-    faceLostAt: null as number | null,
-    lastCenter: null as { x: number; y: number; t: number } | null,
-    wasNearEdge: false,
-  });
+  // Per-frame tracking state for the detector (refs, not state: it changes
+  // every tick and nothing renders from it directly).
+  const proctorRef = useRef(newProctorTracker());
+  // Multi-face evidence frames not yet saved. Sent with the next /save and
+  // removed only once that save succeeds, so a failed save loses nothing.
+  const pendingEvidenceRef = useRef<string[]>(resume?.pendingEvidence ?? []);
 
-  // Proctoring: detect whether a face is visible in the camera feed.
-  // Recording is blocked while no face is detected; degrades gracefully
-  // (recording allowed) if the detector fails to load.
+  // Save progress so a refresh resumes here instead of ending the interview.
+  // Held in a ref so event handlers always save the latest render's values.
+  const saveProgress = () =>
+    saveInterview({
+      sessionId,
+      user: { name, email, photo, role },
+      consentAcceptedAt,
+      progress: {
+        currentQuestion,
+        questionCount,
+        totalQuestions,
+        transcript,
+        answerSaved: answerSavedRef.current,
+        interviewComplete,
+        elapsedSeconds,
+        tabSwitches,
+        copyAttempts,
+        proctorStats: {
+          ...proctorStats,
+          // Tracking restarts after a refresh, so count an absence so far.
+          faceLostSeconds:
+            proctorStats.faceLostSeconds + ongoingAbsenceSeconds(proctorRef.current, performance.now()),
+        },
+        photoSent: photoSentRef.current,
+        pendingEvidence: pendingEvidenceRef.current,
+      },
+    });
+  const saveProgressRef = useRef(saveProgress);
+  saveProgressRef.current = saveProgress;
+  useEffect(() => {
+    saveProgressRef.current();
+  }, [currentQuestion, questionCount, totalQuestions, transcript, interviewComplete, tabSwitches, copyAttempts, proctorStats]);
+
+  // The final save on the way out picks up what changes without a re-save above
+  // (the clock, frames just captured). The prompt catches an accidental refresh;
+  // it is skipped when the page itself has told the candidate to refresh.
+  useEffect(() => {
+    const onPageHide = () => saveProgressRef.current();
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (!interviewComplete && !cameraError) e.preventDefault();
+    };
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("beforeunload", onBeforeUnload);
+    };
+  }, [interviewComplete, cameraError]);
+
+  // Proctoring: face presence, second person in view, and movement.
+  //
+  // Each signal must PERSIST before it counts. The detector runs on every
+  // tick and single-frame misses are common (a blink, a hand to the face,
+  // bad light), and counting raw frame transitions meant ordinary behaviour
+  // racked up "left view" and "movement" events. Recording is blocked while
+  // no face is visible; everything degrades gracefully (recording allowed)
+  // if the detector fails to load.
   useEffect(() => {
     if (!cameraStream) return;
     let cancelled = false;
@@ -563,78 +642,84 @@ function InterviewPage({
         const fileset = await vision.FilesetResolver.forVisionTasks(
           "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.22-rc.20250304/wasm"
         );
+        const baseOptions = {
+          modelAssetPath:
+            "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite",
+        };
         const detector = await vision.FaceDetector.createFromOptions(fileset, {
-          baseOptions: {
-            modelAssetPath:
-              "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite",
-          },
+          baseOptions,
           runningMode: "VIDEO",
+          minDetectionConfidence: PROCTOR.minFaceScore,
         });
         if (cancelled) {
           detector.close();
           return;
         }
+        // Registered before the next await so an unmount in between closes it.
         faceDetectorRef.current = detector;
+        // Second instance for still crops: confirms extra faces are people
+        // and not background objects.
+        const cropDetector = await vision.FaceDetector.createFromOptions(fileset, {
+          baseOptions,
+          runningMode: "IMAGE",
+          minDetectionConfidence: PROCTOR.recheckScore,
+        });
+        if (cancelled) {
+          cropDetector.close();
+          return;
+        }
+        faceDetectorRef.current = {
+          close: () => {
+            detector.close();
+            cropDetector.close();
+          },
+        };
+        let recheck: { video: HTMLVideoElement; isRealFace: (f: Face) => boolean } | null = null;
+        proctorRef.current = newProctorTracker();
         intervalId = window.setInterval(() => {
           const video = videoRef.current;
-          if (!video || video.readyState < 2) return;
+          if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
+          let faces: Face[];
           try {
-            const result = detector.detectForVideo(video, performance.now());
-            const detections = result.detections;
-            const count = detections.length;
-            const now = performance.now();
-            const p = proctorRef.current;
-
-            setFaceStatus(count > 0 ? "detected" : "none");
-
-            // Second person in frame (transition into >1 faces, including the first frame)
-            if (count > 1 && p.lastFaceCount <= 1) {
-              setProctorStats((s) => ({ ...s, multipleFacesCount: s.multipleFacesCount + 1 }));
+            faces = detector
+              .detectForVideo(video, performance.now())
+              .detections.flatMap((d) => {
+                const b = d.boundingBox;
+                if (!b) return [];
+                const face = {
+                  x: b.originX / video.videoWidth,
+                  y: b.originY / video.videoHeight,
+                  w: b.width / video.videoWidth,
+                  h: b.height / video.videoHeight,
+                };
+                // Tiny boxes are almost always false positives (patterns,
+                // posters); a real person anywhere in shot is larger.
+                return face.w >= PROCTOR.minFaceWidth ? [face] : [];
+              })
+              .sort((a, b) => b.w * b.h - a.w * a.h);
+            if (recheck?.video !== video) {
+              recheck = { video, isRealFace: createFaceRecheck(cropDetector, video) };
             }
-
-            // Face absence: count each disappearance and how long it lasted
-            if (count === 0 && p.lastFaceCount > 0) {
-              p.faceLostAt = now;
-            }
-            if (count > 0 && p.lastFaceCount === 0 && p.faceLostAt !== null) {
-              const seconds = (now - p.faceLostAt) / 1000;
-              p.faceLostAt = null;
-              setProctorStats((s) => ({
-                ...s,
-                faceLostCount: s.faceLostCount + 1,
-                faceLostSeconds: s.faceLostSeconds + seconds,
-              }));
-            }
-            p.lastFaceCount = count;
-
-            // Out-of-frame drift and sudden position jumps (bounding box geometry)
-            const box = count > 0 ? detections[0].boundingBox : undefined;
-            if (box && video.videoWidth > 0 && video.videoHeight > 0) {
-              const cx = (box.originX + box.width / 2) / video.videoWidth;
-              const cy = (box.originY + box.height / 2) / video.videoHeight;
-              const margin = 0.07;
-              const nearEdge =
-                cx < margin || cx > 1 - margin || cy < margin || cy > 1 - margin ||
-                box.originX <= 2 || box.originY <= 2 ||
-                box.originX + box.width >= video.videoWidth - 2 ||
-                box.originY + box.height >= video.videoHeight - 2;
-              let jumped = false;
-              if (p.lastCenter && now - p.lastCenter.t < 2500) {
-                jumped = Math.hypot(cx - p.lastCenter.x, cy - p.lastCenter.y) > 0.3;
-              }
-              if ((nearEdge && !p.wasNearEdge) || jumped) {
-                setProctorStats((s) => ({ ...s, movementEvents: s.movementEvents + 1 }));
-              }
-              p.wasNearEdge = nearEdge;
-              p.lastCenter = { x: cx, y: cy, t: now };
-            } else {
-              p.lastCenter = null;
-              p.wasNearEdge = false;
-            }
-          } catch (_) {
-            // Detection hiccup on a single frame — keep previous status
+            faces = confirmFaces(faces, recheck.isRealFace);
+          } catch {
+            return; // Detection hiccup on a single frame — keep previous state
           }
-        }, 800);
+          const events = trackProctorFrame(proctorRef.current, faces, performance.now());
+
+          setFaceStatus(events.faceVisible ? "detected" : "none");
+          if (events.leftFrame || events.returnedAfterSeconds !== null || events.multipleFaces || events.movement) {
+            setProctorStats((s) => ({
+              faceLostCount: s.faceLostCount + (events.leftFrame ? 1 : 0),
+              faceLostSeconds: s.faceLostSeconds + (events.returnedAfterSeconds ?? 0),
+              multipleFacesCount: s.multipleFacesCount + (events.multipleFaces ? 1 : 0),
+              movementEvents: s.movementEvents + (events.movement ? 1 : 0),
+            }));
+          }
+          if (events.captureEvidence) {
+            const shot = captureEvidenceFrame(video, faces);
+            if (shot) pendingEvidenceRef.current.push(shot);
+          }
+        }, PROCTOR.tickMs);
       } catch (err) {
         console.error("Face detection unavailable:", err);
         if (!cancelled) setFaceStatus("unavailable");
@@ -753,6 +838,8 @@ function InterviewPage({
   useEffect(() => {
     const onFullscreenChange = () => setIsFullscreen(!!document.fullscreenElement);
     document.addEventListener("fullscreenchange", onFullscreenChange);
+    // The change may have fired between the first render and this listener.
+    onFullscreenChange();
     return () => document.removeEventListener("fullscreenchange", onFullscreenChange);
   }, []);
 
@@ -815,7 +902,7 @@ function InterviewPage({
         // mid-interview, the track ends — surface it so recording is blocked.
         s.getVideoTracks().forEach((t) => {
           t.onended = () => {
-            setCameraError("Your camera turned off. Please re-enable it and refresh the page to continue.");
+            setCameraError("Your camera turned off. Please re-enable it and refresh the page — your progress is kept.");
           };
         });
         setCameraStream(videoOnly);
@@ -910,14 +997,14 @@ function InterviewPage({
     return () => stopSpeaking();
   }, [currentQuestion, interviewComplete]);
 
-  // Set first question and clean up on unmount
+  // Clean up on unmount
   useEffect(() => {
-    setCurrentQuestion("Introduce yourself.");
     return () => {
       if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
         try { mediaRecorderRef.current.stop(); } catch (_) {}
       }
       if (intervalIdRef.current) clearInterval(intervalIdRef.current);
+      if (recordingLimitRef.current) clearTimeout(recordingLimitRef.current);
     };
   }, []);
 
@@ -1047,6 +1134,7 @@ function InterviewPage({
 
       try {
         const formData = new FormData();
+        formData.append("session_id", sessionId);
         formData.append("file", audioBlob, `recording.${mimeType === "audio/webm" ? "webm" : "ogg"}`);
         const res = await fetch(`${API_BASE_URL}/transcribe`, { method: "POST", body: formData });
         if (!res.ok) throw new Error("Transcription request failed");
@@ -1057,7 +1145,11 @@ function InterviewPage({
           return;
         }
         setTranscript(data.transcript);
-        setStatusText("Transcription complete — review and submit.");
+        setStatusText(
+          hitTimeLimit
+            ? "Time limit reached — review what was recorded and submit."
+            : "Transcription complete — review and submit.",
+        );
       } catch (err) {
         console.error("Transcription error:", err);
         setStatusText("Transcription failed. Please retake and try again.");
@@ -1067,6 +1159,11 @@ function InterviewPage({
     };
 
     mediaRecorderRef.current = recorder;
+    let hitTimeLimit = false;
+    recordingLimitRef.current = window.setTimeout(() => {
+      hitTimeLimit = true;
+      stopRecording();
+    }, MAX_RECORDING_SECONDS * 1000);
     peakLevelRef.current = 0;
     recorder.start();
     isRecordingRef.current = true;
@@ -1082,6 +1179,10 @@ function InterviewPage({
   };
 
   const stopRecording = () => {
+    if (recordingLimitRef.current) {
+      clearTimeout(recordingLimitRef.current);
+      recordingLimitRef.current = null;
+    }
     if (intervalIdRef.current) {
       clearInterval(intervalIdRef.current);
       intervalIdRef.current = null;
@@ -1116,7 +1217,13 @@ function InterviewPage({
       const ctx = canvas.getContext("2d");
       if (!ctx) return null;
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-      const dataUrl = canvas.toDataURL("image/jpeg", 0.7);
+      // Step quality down until it fits one Google Sheets cell; the backend
+      // keeps a larger photo off the sheet, which loses it on a restart.
+      let dataUrl = "";
+      for (const quality of [0.7, 0.55, 0.4]) {
+        dataUrl = canvas.toDataURL("image/jpeg", quality);
+        if (dataUrl.length <= PROCTOR.maxSheetImageChars) break;
+      }
       capturedPhotoRef.current = dataUrl;
       return dataUrl;
     } catch {
@@ -1143,6 +1250,10 @@ function InterviewPage({
     if (!photoSentRef.current) {
       photoForThisSave = captureSnapshot();
     }
+    const evidenceForThisSave = pendingEvidenceRef.current.slice();
+    // An absence still in progress has not been added to the total yet
+    // (that happens when the face returns); report it as it stands.
+    const faceLostSecondsNow = proctorStats.faceLostSeconds + ongoingAbsenceSeconds(proctorRef.current, performance.now());
 
     // Retrying after a failure must not repeat work already committed. The
     // previous version re-ran the save AND re-incremented the question count
@@ -1167,28 +1278,33 @@ function InterviewPage({
             copy_attempts: copyAttempts,
             consent_accepted_at: consentAcceptedAt,
             face_lost_count: proctorStats.faceLostCount,
-            face_lost_seconds: Math.round(proctorStats.faceLostSeconds),
+            face_lost_seconds: Math.round(faceLostSecondsNow),
             multiple_faces_count: proctorStats.multipleFacesCount,
             movement_events: proctorStats.movementEvents,
-            photo: photoForThisSave
+            photo: photoForThisSave,
+            multi_face_photos: evidenceForThisSave,
           })
         }, {
           onRetry: () => setStatusText("Saving your answer — retrying…"),
         });
         answerSavedRef.current = true;
         if (photoForThisSave) photoSentRef.current = true;
+        // Frames captured while this save was in flight stay queued.
+        pendingEvidenceRef.current = pendingEvidenceRef.current.slice(evidenceForThisSave.length);
+        // A refresh while the next question loads must not save this one again.
+        saveProgressRef.current();
       }
 
-      // ---- Step 2: advance the counter, once
-      // Counted only after the answer is safely stored, so the progress shown
-      // can never run ahead of what the backend actually has.
+      // ---- Step 2: work out the new count
+      // Applied only together with the next question (or completion), so a
+      // failure or a refresh in between resumes from the right question.
       const newQuestionCount = questionCount + 1;
-      setQuestionCount(newQuestionCount);
 
       // Check if this was the last question (against the most recently
       // decided total — the backend may have already extended it based on
       // how earlier answers went, or may extend it further in this call).
       if (newQuestionCount >= totalQuestions) {
+        setQuestionCount(newQuestionCount);
         setInterviewComplete(true);
         setStatusText("Interview complete!");
         setIsProcessing(false); // Stop processing
@@ -1207,6 +1323,7 @@ function InterviewPage({
             message: answerForThisTurn,
             domain: role,
             name,
+            question_number: newQuestionCount,
           })
         },
         { onRetry: () => setStatusText("Connection hiccup — retrying…") },
@@ -1221,6 +1338,7 @@ function InterviewPage({
       if (typeof data.total_questions === "number") {
         setTotalQuestions(data.total_questions);
       }
+      setQuestionCount(newQuestionCount);
       setCurrentQuestion(data.question);
       // This turn is fully committed — arm the latch for the next answer.
       answerSavedRef.current = false;
@@ -1233,9 +1351,6 @@ function InterviewPage({
 
     } catch (error) {
       console.error('Failed to submit answer:', error);
-      // Roll the counter back to whatever the backend actually has, so a retry
-      // resumes from the right question instead of skipping one.
-      setQuestionCount(questionCount);
       showCustomAlert(friendlyMessage(
         error,
         "We couldn't reach the interview service. Your answer is still here — please press Submit again.",
@@ -1271,6 +1386,34 @@ function InterviewPage({
             <p className="mt-3 text-[11.5px] text-txt-low">
               Or press <span className="font-semibold text-txt-mid">{FULLSCREEN_SHORTCUT}</span> on your keyboard
             </p>
+          </div>
+        </div>
+      )}
+
+      {/* An in-page dialog: a native confirm() would drop out of fullscreen. */}
+      {confirmingExit && !interviewComplete && (
+        <div
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="exit-title"
+          aria-describedby="exit-body"
+          className="fixed inset-0 z-40 flex items-center justify-center bg-ink/95 backdrop-blur-md px-6"
+        >
+          <div className="vh-card max-w-md w-full p-7 text-center">
+            <h2 id="exit-title" className="text-[17px] font-bold text-txt-hi">Exit the interview?</h2>
+            <p id="exit-body" className="mt-2 text-[13.5px] leading-relaxed text-txt-low">
+              You won't be able to come back to it. Your invite code has been used, so starting again may need a new one.
+            </p>
+            <button
+              autoFocus
+              onClick={() => setConfirmingExit(false)}
+              className="mt-5 w-full px-5 py-3 text-[13.5px] rounded-xl font-semibold vh-btn-primary"
+            >
+              Continue interview
+            </button>
+            <button onClick={onBack} className="mt-3 w-full vh-btn-ghost justify-center px-5 py-3 text-[13.5px]">
+              Exit interview
+            </button>
           </div>
         </div>
       )}
@@ -1324,12 +1467,12 @@ function InterviewPage({
             Tab switches: {tabSwitches} · Copy attempts: {copyAttempts}
           </p>
         </div>
-        {(proctorStats.faceLostCount > 0 || proctorStats.multipleFacesCount > 0 || proctorStats.movementEvents > 0) && (
+        {(proctorStats.faceLostCount > 0 || proctorStats.multipleFacesCount > 0 || proctorStats.movementEvents >= PROCTOR.movementFlagThreshold) && (
           <div className="px-2 sm:px-3.5 py-1 sm:py-1.5 border-t border-hairline bg-amber-500/10">
             <p className="text-[9.5px] sm:text-[11px] leading-relaxed text-amber-400">
               {proctorStats.faceLostCount > 0 && `Left view: ${proctorStats.faceLostCount}× `}
               {proctorStats.multipleFacesCount > 0 && `· Multiple faces: ${proctorStats.multipleFacesCount}× `}
-              {proctorStats.movementEvents > 0 && `· Movement: ${proctorStats.movementEvents}×`}
+              {proctorStats.movementEvents >= PROCTOR.movementFlagThreshold && `· Movement flagged`}
             </p>
           </div>
         )}
@@ -1353,7 +1496,7 @@ function InterviewPage({
                 <p className="text-[11px] text-txt-low">{email}</p>
               </div>
             </div>
-            <button onClick={onBack} className="text-[13px] text-txt-mid hover:text-txt-hi transition-colors">Exit</button>
+            <button onClick={() => (interviewComplete ? onBack() : setConfirmingExit(true))} className="text-[13px] text-txt-mid hover:text-txt-hi transition-colors">Exit</button>
           </div>
         </div>
         {/* Progress */}
@@ -1464,7 +1607,7 @@ function InterviewPage({
                         {isRecording && (
                           <span className="inline-flex items-center gap-2 rounded-full border border-[rgba(177,18,38,.3)] bg-[rgba(177,18,38,.07)] px-3 py-1 text-[10.5px] font-semibold tracking-[0.12em] text-[#C4818A]">
                             REC
-                            <span className="tabular-nums font-medium tracking-[0.04em] text-[#DFA2A8]">{formatTime(totalSeconds)}</span>
+                            <span className="tabular-nums font-medium tracking-[0.04em] text-[#DFA2A8]">{formatTime(totalSeconds)} / {formatTime(MAX_RECORDING_SECONDS)}</span>
                           </span>
                         )}
                       </div>

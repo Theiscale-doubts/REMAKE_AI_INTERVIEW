@@ -1,6 +1,8 @@
 import uuid
 import os
 import json
+import hashlib
+import hmac
 import time
 import logging
 import bisect
@@ -28,7 +30,7 @@ logging.basicConfig(
 )
 log = logging.getLogger("voxhire.api")
 
-from fastapi import FastAPI, HTTPException, UploadFile, File, Header, Request
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Header, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -36,7 +38,9 @@ from pydantic import BaseModel, Field
 from .storage import extract_values
 from .agent import (
     MIN_QUESTIONS,
+    SESSION_TTL_SECONDS,
     run_agent_turn,
+    interview_in_progress,
     end_session,
     session_count,
     GROQ_MODEL,
@@ -44,13 +48,23 @@ from .agent import (
 )
 from .storage import (
     save_qa_tool,
+    attach_multi_face_photos,
     record_score,
+    recorded_evaluation,
+    restore_session,
+    row_to_session_entries,
+    mark_session_complete,
     verify_sheets,
     sheets_status,
     search_sessions,
     invalidate_rows_cache,
     sync_queue_depth,
     flush_sync_queue,
+    movement_flagged,
+    stored_movement_flag,
+    session_multi_face_photos,
+    MAX_MULTI_FACE_PHOTOS,
+    SHEET_CELL_IMAGE_LIMIT,
 )
 from groq import Groq
 
@@ -143,8 +157,8 @@ app.add_middleware(
 
 # Hard ceiling on any request body. Starlette streams the body into memory, so
 # without this a single client can push the 512MB instance into an OOM kill by
-# POSTing a multi-hundred-megabyte payload — no auth required, since /api/save
-# and /api/transcribe are both public by design.
+# POSTing a multi-hundred-megabyte payload. The body is read before the session
+# id in it can be checked, so no valid session is needed to try.
 _MAX_BODY_BYTES = int(os.getenv("MAX_BODY_BYTES", str(12 * 1024 * 1024)))
 
 # Global per-IP backstop across every endpoint, on top of the tighter
@@ -350,16 +364,29 @@ _RATE_MAX_KEYS = 20_000
 _RATE_PRUNE_INTERVAL = 60.0
 
 
+# The header the hosting proxy puts the real client IP in. Render's edge is
+# Cloudflare, which always sets CF-Connecting-IP itself. X-Forwarded-For is not
+# usable there: a caller can send their own and Render only appends to it, so
+# reading its first entry let anyone pick a new "IP" per request and walk past
+# every limit below. Off Render no header is trusted unless one is named.
+_CLIENT_IP_HEADER = os.getenv("CLIENT_IP_HEADER", "CF-Connecting-IP" if os.getenv("RENDER") else "").strip()
+_warned_no_client_ip = False
+
+
 def _client_ip(request: Request | None) -> str:
-    # Render (and most PaaS) sit behind a proxy — the real client IP is the
-    # first hop in X-Forwarded-For, not request.client.host (that's the proxy).
-    # Note this header is client-controlled and trivially spoofed; the pruning
-    # above is what keeps a spoofing client from growing the bucket dict.
+    global _warned_no_client_ip
     if request is None:
         return "unknown"
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()[:64]
+    if _CLIENT_IP_HEADER:
+        # In a comma-separated header the last entry is the one our own proxy
+        # added; anything before it may have come from the caller.
+        value = request.headers.get(_CLIENT_IP_HEADER, "").split(",")[-1].strip()
+        if value:
+            return value[:64]
+        if not _warned_no_client_ip:
+            _warned_no_client_ip = True
+            log.warning("Requests carry no %s header: clients behind the same proxy share "
+                        "one rate limit. Check CLIENT_IP_HEADER.", _CLIENT_IP_HEADER)
     return request.client.host if request.client else "unknown"
 
 
@@ -379,8 +406,9 @@ def _prune_rate_buckets(now: float) -> None:
             _rate_buckets.pop(k, None)
 
 
-def _rate_limited(key: str, limit: int, window_seconds: int) -> bool:
-    """True if `key` has already hit `limit` calls within the trailing window."""
+def _rate_limited(key: str, limit: int, window_seconds: int, record: bool = True) -> bool:
+    """True if `key` has already hit `limit` calls within the trailing window.
+    Counts this call too, unless `record` is False."""
     now = time.time()
     with _rate_lock:
         _prune_rate_buckets(now)
@@ -394,7 +422,8 @@ def _rate_limited(key: str, limit: int, window_seconds: int) -> bool:
             del hits[:keep]
         if len(hits) >= limit:
             return True
-        hits.append(now)
+        if record:
+            hits.append(now)
         return False
 
 
@@ -407,6 +436,55 @@ def _enforce(request: Request | None, bucket: str, limit: int, window_seconds: i
             headers={"Retry-After": str(window_seconds)},
         )
 
+# ── Session ids ───────────────────────────────────────────────────────────
+# /api/start is where the invite code is checked, so every endpoint that costs
+# money or stores data must be able to tell that a session id came from there.
+# The id is therefore signed: "<uuid>-<issue time>-<signature>". Nothing has to
+# be remembered, so it stays valid across a restart, which would wipe any list
+# of issued ids on an ephemeral host.
+#
+# SESSION_SECRET is optional. The fallback is another long random secret the
+# deployment already has, never ADMIN_PASSWORD: every candidate sees a signed
+# id, and one made from a guessable password could be used to test guesses.
+_session_key = hashlib.sha256(b"voxhire-session-id:" + (
+    os.getenv("SESSION_SECRET", "").strip()
+    or os.getenv("GROQ_API_KEY", "").strip()
+    or secrets.token_hex(32)
+).encode()).digest()
+
+
+def _sign_session(body: str) -> str:
+    # 18 hex digits keeps the whole id at 64 characters, the limit everywhere.
+    return hmac.new(_session_key, body.encode(), hashlib.sha256).hexdigest()[:18]
+
+
+def _new_session_id() -> str:
+    body = f"{uuid.uuid4()}-{int(time.time()):08x}"
+    return f"{body}-{_sign_session(body)}"
+
+
+def _session_is_valid(session_id: str | None) -> bool:
+    body, _, signature = (session_id or "").rpartition("-")
+    if not body or not hmac.compare_digest(signature.encode(), _sign_session(body).encode()):
+        return False
+    return time.time() - int(body.rpartition("-")[2], 16) < SESSION_TTL_SECONDS
+
+
+def _require_session(session_id: str | None) -> None:
+    if not _session_is_valid(session_id):
+        raise HTTPException(
+            status_code=401,
+            detail="This interview session is not valid or has expired. Please start again with an invite code.",
+        )
+
+
+def _enforce_session_quota(bucket: str, session_id: str, limit: int) -> None:
+    """Hourly cap per interview, so one invite code cannot be used to run an
+    unlimited number of LLM calls from many addresses."""
+    if _rate_limited(f"{bucket}-session:{session_id}", limit=limit, window_seconds=3600):
+        raise HTTPException(status_code=429, detail="This interview has made too many requests. Please try again later.")
+
+
 # Field ceilings. Every one of these arrives from an unauthenticated public
 # endpoint, so an unbounded str was a direct path to filling memory, the JSON
 # stores and the Google Sheet with junk. The limits sit far above any real
@@ -416,6 +494,9 @@ _MAX_NAME = 120
 _MAX_EMAIL = 254             # RFC 5321 maximum
 _MAX_ROLE = 64
 _MAX_PHOTO_CHARS = 900_000   # ~650KB decoded — a webcam JPEG data URL
+# Multi-face evidence frames each go into their own Google Sheets cell. The
+# frontend downsizes to fit; anything larger is dropped at the door.
+_MAX_EVIDENCE_PHOTO_CHARS = SHEET_CELL_IMAGE_LIMIT
 
 
 class ChatRequest(BaseModel):
@@ -426,6 +507,9 @@ class ChatRequest(BaseModel):
     # the model might infer from the transcribed "introduce yourself" answer,
     # since speech-to-text frequently mangles non-English (e.g. Hindi) names.
     name: str | None = Field(default=None, max_length=_MAX_NAME)
+    # Which question `message` answers (1-based), so that a retry of a request
+    # that did reach the server is recognised instead of counted twice.
+    question_number: int | None = Field(default=None, ge=1, le=1000)
 
 class InterviewResult(BaseModel):
     score: float
@@ -449,6 +533,14 @@ class InterviewResult(BaseModel):
     face_lost_seconds: int = 0
     multiple_faces_count: int = 0
     movement_events: int = 0
+    # Movement is reported as a flag, not a count: raised only once sustained
+    # movement episodes reach storage.MOVEMENT_FLAG_THRESHOLD.
+    movement_flagged: bool = False
+    # How many evidence frames were captured when a second face was in view.
+    # The frames themselves are admin-only (/api/admin/evidence): this report
+    # is public to anyone holding the session id, and the frames can show
+    # people who never consented to being recorded.
+    multi_face_photo_count: int = 0
 
 class AdminVerifyRequest(BaseModel):
     # Capped so an oversized password field cannot burn memory or comparison
@@ -476,6 +568,12 @@ class SaveRequest(BaseModel):
     # Interview-time webcam snapshot (data URL). Sent once; stored on the first
     # entry of the session. Optional — absence just means no photo is shown.
     photo: str | None = Field(default=None, max_length=_MAX_PHOTO_CHARS)
+    # Evidence frames captured since the last successful save, each taken when
+    # a second face was confirmed in view. Validated individually on receipt.
+    # The bound is deliberately looser than MAX_MULTI_FACE_PHOTOS: a list over
+    # the cap is trimmed by storage, whereas failing validation here would
+    # reject the candidate's answer that the photos ride along with.
+    multi_face_photos: list[str] | None = Field(default=None, max_length=20)
 
 @app.get("/api/check")
 def start_chek():
@@ -532,7 +630,7 @@ def start_session(http_request: Request, code: str | None = None):
 
     # Generate the session id up front so a dynamic code can be linked to the
     # session it creates (lets the admin page map code → session → result).
-    session_id = str(uuid.uuid4())
+    session_id = _new_session_id()
 
     if gate_enabled:
         allowed = False
@@ -548,7 +646,12 @@ def start_session(http_request: Request, code: str | None = None):
                 detail="Invalid or expired invite code. Please check the code you received and try again.",
             )
 
+    # Brand new, so there is nothing on the sheet to restore for it.
+    mark_session_complete(session_id)
     return {"session_id": session_id}
+
+
+_ADMIN_FAILURES_MAX = 100   # wrong passwords per 15 minutes, all clients together
 
 
 @app.post("/api/admin/verify")
@@ -559,11 +662,20 @@ def admin_verify(request: AdminVerifyRequest, http_request: Request):
     if _rate_limited(f"admin-verify:{_client_ip(http_request)}", limit=5, window_seconds=900):
         raise HTTPException(status_code=429, detail="Too many attempts. Please try again later.")
 
+    # And a cap on wrong passwords from everyone together, so that spreading the
+    # guesses over many addresses does not help. The cost is that a flood of
+    # guesses also blocks a real sign-in until it stops; sessions already signed
+    # in are unaffected.
+    if _rate_limited("admin-verify-failed", _ADMIN_FAILURES_MAX, 900, record=False):
+        raise HTTPException(status_code=429, detail="Too many attempts. Please try again later.")
+
     admin_password = os.getenv("ADMIN_PASSWORD", "").strip()
     if not admin_password:
         raise HTTPException(status_code=503, detail="Admin access is not configured on the server.")
     # Constant-time comparison to avoid leaking the password via timing.
-    if not secrets.compare_digest(request.password, admin_password):
+    # Compared as bytes: on str it raises for any non-ASCII character.
+    if not secrets.compare_digest(request.password.encode("utf-8", "replace"), admin_password.encode()):
+        _rate_limited("admin-verify-failed", _ADMIN_FAILURES_MAX, 900)
         raise HTTPException(status_code=401, detail="Incorrect password.")
     token = _issue_admin_token()
     return {"token": token, "expires_in": _ADMIN_TOKEN_TTL_SECONDS}
@@ -699,12 +811,35 @@ async def list_results(
     return payload
 
 
+@app.get("/api/admin/evidence/{session_id}")
+async def get_evidence(
+    session_id: str,
+    http_request: Request,
+    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+):
+    """Multi-face evidence frames for one interview (requires an operator token)."""
+    _enforce(http_request, "admin-evidence", limit=60, window_seconds=60)
+    if not _valid_admin_token(x_admin_token or ""):
+        raise HTTPException(status_code=401, detail="Invalid or expired admin session. Please sign in again.")
+    if len(session_id) > 64:
+        raise HTTPException(status_code=400, detail="Invalid session id.")
+    with _store_lock:
+        entries = _session_qa.get(session_id) or []
+        photos = list(entries[0].get("MultiFacePhotos") or []) if entries else []
+    if not photos:
+        photos = await run_in_threadpool(session_multi_face_photos, session_id)
+    return {"photos": [p for p in photos if _valid_photo(p)]}
+
+
 @app.post("/api/chat")
 async def chat_endpoint(request: ChatRequest, http_request: Request):
     # Generous cap — a full 9-question interview makes ~9 calls here, so this
     # only bites automated abuse/cost-drain, never a real candidate.
     _enforce(http_request, "chat", limit=30, window_seconds=60)
     _enforce(http_request, "chat-hr", limit=300, window_seconds=3600)
+    _require_session(request.session_id)
+    # An interview is at most 14 turns; the rest is room for retries.
+    _enforce_session_quota("chat", request.session_id, limit=60)
 
     try:
         # run_agent_turn does a blocking LLM call; keep it off the event loop.
@@ -714,6 +849,7 @@ async def chat_endpoint(request: ChatRequest, http_request: Request):
             session_id=request.session_id,
             domain=request.domain,
             name=request.name,
+            question_number=request.question_number,
         )
     except NoLLMProviderError as e:
         log.error("/api/chat unavailable: %s", e)
@@ -727,9 +863,8 @@ async def chat_endpoint(request: ChatRequest, http_request: Request):
     return agent_response
 
 
-# Ceilings on the public write path. /api/save takes no authentication by
-# design (the candidate's browser posts to it mid-interview with only a session
-# id), so these are what stop it being used as free unbounded storage.
+# Ceilings on the candidate's write path. A signed session id is all /api/save
+# asks for, so these stop one invite code being used as unbounded storage.
 _MAX_ENTRIES_PER_SESSION = 40      # comfortably above agent.MAX_QUESTIONS (15)
 _MAX_STORED_SESSIONS = int(os.getenv("MAX_STORED_SESSIONS", "400"))
 
@@ -761,14 +896,68 @@ def _valid_photo(photo: str | None) -> bool:
     return bool(photo) and photo.startswith(("data:image/jpeg;base64,", "data:image/png;base64,", "data:image/webp;base64,"))
 
 
+def _to_int_safe(value) -> int:
+    try:
+        return int(float(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _valid_evidence_photos(photos: list[str] | None) -> list[str]:
+    return [p for p in (photos or []) if _valid_photo(p) and len(p) <= _MAX_EVIDENCE_PHOTO_CHARS]
+
+
+def _store_evidence(entries: list, evidence: list[str]) -> bool:
+    """Add evidence frames to the session's first entry (what the report
+    reads), deduplicated so a retried save cannot store a frame twice."""
+    stored = entries[0].setdefault("MultiFacePhotos", [])
+    before = len(stored)
+    for p in evidence:
+        if p not in stored and len(stored) < MAX_MULTI_FACE_PHOTOS:
+            stored.append(p)
+    return len(stored) > before
+
+
+def _restore_after_restart(session_id: str) -> None:
+    """Reload a session this process has no full copy of from the sheet.
+
+    Best effort: if the sheet cannot be read the interview carries on, and the
+    sheet write itself merges rather than overwriting.
+    """
+    try:
+        row = restore_session(session_id)
+    except Exception as exc:
+        log.warning("Could not restore session %s from the sheet: %s", session_id, exc)
+        return
+    if not row:
+        return
+    restored = row_to_session_entries(row)
+    with _store_lock:
+        current = _session_qa.get(session_id) or []
+        if len(restored) <= len(current):
+            return
+        # Images too large for a sheet cell exist only in memory.
+        if current:
+            if current[0].get("Photo") and not restored[0].get("Photo"):
+                restored[0]["Photo"] = current[0]["Photo"]
+            _store_evidence(restored, current[0].get("MultiFacePhotos") or [])
+        _session_qa[session_id] = restored
+        _evict_oldest_sessions()
+        _flush_store(_session_qa)
+    log.info("Restored %d answer(s) for session %s from the sheet", len(restored), session_id)
+
+
 @app.post("/api/save")
 def save_endpoint(request: SaveRequest, http_request: Request):
     # Roughly one save per answered question. 40/min per IP is far above a real
     # candidate's pace and still shuts down a flood.
     _enforce(http_request, "save", limit=40, window_seconds=60)
+    _require_session(request.session_id)
+    evidence = _valid_evidence_photos(request.multi_face_photos)
 
     # Store in memory and persist to disk so restarts don't lose data
     if request.session_id:
+        _restore_after_restart(request.session_id)
         with _store_lock:
             if request.session_id not in _session_qa:
                 _session_qa[request.session_id] = []
@@ -782,32 +971,50 @@ def save_endpoint(request: SaveRequest, http_request: Request):
             if entries and entries[-1].get("Question") == request.question \
                     and entries[-1].get("Answer") == request.answer:
                 log.info("Duplicate save ignored for session %s", request.session_id)
-                return {"status": "ok", "duplicate": True}
-            if len(entries) >= _MAX_ENTRIES_PER_SESSION:
-                # A real interview can never reach this. Reject rather than
-                # grow, so one session id cannot be used as an append-only sink.
-                raise HTTPException(status_code=409, detail="This interview already has the maximum number of recorded answers.")
-            entries.append({
-                "Question": request.question,
-                "Answer": request.answer,
-                "Session_id": request.session_id,
-                "Name": request.name or "",
-                "Email": request.email or "",
-                "Role": request.role or "",
-                "TabSwitches": request.tab_switches or 0,
-                "CopyAttempts": request.copy_attempts or 0,
-                "ConsentAcceptedAt": request.consent_accepted_at or "",
-                "FaceLostCount": request.face_lost_count or 0,
-                "FaceLostSeconds": request.face_lost_seconds or 0,
-                "MultipleFacesCount": request.multiple_faces_count or 0,
-                "MovementEvents": request.movement_events or 0,
-            })
-            # Keep the snapshot on the FIRST entry only (that's what the report
-            # reads), and never overwrite one already captured. This also avoids
-            # duplicating the base64 image across every Q&A entry.
-            if _valid_photo(request.photo) and not entries[0].get("Photo"):
-                entries[0]["Photo"] = request.photo
-            _flush_store(_session_qa)
+                # The answer is already stored, but a manual resubmit can carry
+                # evidence frames captured since — and the client drops them
+                # from its queue on this "ok", so they must be kept here.
+                new_evidence = _store_evidence(entries, evidence)
+                if new_evidence:
+                    _flush_store(_session_qa)
+                return_duplicate = True
+            else:
+                return_duplicate = False
+                new_evidence = False
+                if len(entries) >= _MAX_ENTRIES_PER_SESSION:
+                    # A real interview can never reach this. Reject rather than
+                    # grow, so one session id cannot be used as an append-only sink.
+                    raise HTTPException(status_code=409, detail="This interview already has the maximum number of recorded answers.")
+                entries.append({
+                    "Question": request.question,
+                    "Answer": request.answer,
+                    "Session_id": request.session_id,
+                    "Name": request.name or "",
+                    "Email": request.email or "",
+                    "Role": request.role or "",
+                    "TabSwitches": request.tab_switches or 0,
+                    "CopyAttempts": request.copy_attempts or 0,
+                    "ConsentAcceptedAt": request.consent_accepted_at or "",
+                    "FaceLostCount": request.face_lost_count or 0,
+                    "FaceLostSeconds": request.face_lost_seconds or 0,
+                    "MultipleFacesCount": request.multiple_faces_count or 0,
+                    "MovementEvents": request.movement_events or 0,
+                    "MovementFlag": "YES" if movement_flagged(request.movement_events) else "NO",
+                })
+                # Keep the snapshot on the FIRST entry only (that's what the report
+                # reads), and never overwrite one already captured. This also avoids
+                # duplicating the base64 image across every Q&A entry.
+                if _valid_photo(request.photo) and not entries[0].get("Photo"):
+                    entries[0]["Photo"] = request.photo
+                _store_evidence(entries, evidence)
+                _flush_store(_session_qa)
+        if return_duplicate:
+            if new_evidence:
+                try:
+                    attach_multi_face_photos(request.session_id, evidence)
+                except Exception as exc:
+                    log.warning("Durable evidence save failed for session %s: %s", request.session_id, exc)
+            return {"status": "ok", "duplicate": True}
 
     # Also persist to CSV + Google Sheets (best effort). Sheets is the durable
     # record on an ephemeral filesystem, so a failure here is logged rather than
@@ -822,6 +1029,7 @@ def save_endpoint(request: SaveRequest, http_request: Request):
             request.photo if _valid_photo(request.photo) else None,
             copy_attempts=request.copy_attempts,
             consent_accepted_at=request.consent_accepted_at,
+            multi_face_photos=evidence,
         )
     except Exception as exc:
         log.warning("Durable save failed for session %s: %s", request.session_id, exc)
@@ -831,10 +1039,17 @@ def save_endpoint(request: SaveRequest, http_request: Request):
 _MAX_AUDIO_BYTES = 10 * 1024 * 1024  # 10MB — comfortably covers a 10-minute single answer at typical webm/Opus bitrates, well above realistic usage (a full 9-question interview is 10-15 min total)
 
 @app.post("/api/transcribe")
-async def transcribe_audio(file: UploadFile = File(...), http_request: Request = None):
+async def transcribe_audio(
+    http_request: Request,
+    file: UploadFile = File(...),
+    session_id: str = Form(default="", max_length=64),
+):
     """Transcribe audio using Groq Whisper."""
     if _rate_limited(f"transcribe:{_client_ip(http_request)}", limit=60, window_seconds=60):
         raise HTTPException(status_code=429, detail="Too many requests. Please slow down and try again shortly.")
+    _require_session(session_id)
+    # Every question may be retaken a few times.
+    _enforce_session_quota("transcribe", session_id, limit=120)
 
     client = _get_groq()
     audio_bytes = await file.read()
@@ -906,6 +1121,19 @@ def _eval_lock_for(session_id: str) -> threading.Lock:
         return _eval_session_locks.setdefault(session_id, threading.Lock())
 
 
+def _cached_evaluation(session_id: str, answered: int) -> dict | None:
+    """The stored evaluation, if it covers every answer given so far.
+
+    A result opened mid-interview is evaluated on the answers that exist then;
+    once more arrive that evaluation is out of date and must be redone.
+    Entries saved before the answer count was recorded are taken as current.
+    """
+    cached = _eval_store.get(session_id)
+    if cached and "score" in cached and "feedback" in cached and cached.get("answers", answered) == answered:
+        return cached
+    return None
+
+
 @app.get("/api/log/{session_id}")
 async def get_interview_results(session_id: str, http_request: Request) -> InterviewResult:
     '''Generate interview evaluation using Groq LLM based on the interview log.'''
@@ -919,9 +1147,13 @@ async def get_interview_results(session_id: str, http_request: Request) -> Inter
 
     Groq_api_key = os.getenv("GROQ_API_KEY")
 
+    await run_in_threadpool(_restore_after_restart, session_id)
+
     # Check in-memory store first (most reliable on Render)
     if session_id in _session_qa and _session_qa[session_id]:
-        log_rows = _session_qa[session_id]
+        # A copy: the interview may still be running, and an answer saved while
+        # the evaluation is in flight must not be counted as part of it.
+        log_rows = list(_session_qa[session_id])
         log.info("Loaded %d Q&A pairs from memory for session %s", len(log_rows), session_id)
     else:
         # Sheets/CSV lookup is blocking network+disk I/O; off the event loop it
@@ -939,8 +1171,8 @@ async def get_interview_results(session_id: str, http_request: Request) -> Inter
 
     # Serve the stored evaluation if this session was already evaluated, so
     # every viewer (candidate or admin) gets the identical score and feedback.
-    cached = _eval_store.get(session_id)
-    if cached and "score" in cached and "feedback" in cached:
+    cached = _cached_evaluation(session_id, len(log_rows))
+    if cached:
         score = float(cached["score"])
         feedback = str(cached["feedback"])
         return _build_result(log_rows, first_entry, score, feedback)
@@ -1030,63 +1262,68 @@ EVALUATION GUIDELINES:
 - Keep each section brief and actionable. Use bullet points for lists. Be direct and constructive.
 """
     
-    client = _get_groq()
-
-    # Single-flight: hold this session's lock across the LLM call so two viewers
-    # opening the fresh result at once produce one evaluation, not two.
+    # Single-flight: hold this session's lock until the evaluation is cached, so
+    # two viewers opening a fresh result at once get one evaluation, not two.
     lock = _eval_lock_for(session_id)
+    answered = len(log_rows)
 
-    def _evaluate() -> str:
+    def _evaluate() -> tuple[float, str]:
         with lock:
             # Re-check under the lock — the request we queued behind may have
             # just written the evaluation we were about to pay for again.
-            cached_inner = _eval_store.get(session_id)
-            if cached_inner and "score" in cached_inner and "feedback" in cached_inner:
-                return ""
-            message = client.chat.completions.create(
-                model=GROQ_MODEL,
-                max_tokens=2000,
-                temperature=0.0,
-                messages=[{"role": "user", "content": prompt}],
-            )
-            return message.choices[0].message.content or ""
+            cached_inner = _cached_evaluation(session_id, answered)
+            if cached_inner:
+                return float(cached_inner["score"]), str(cached_inner["feedback"])
+
+            # Scored before a restart: show that result, don't make a new one.
+            score, feedback = recorded_evaluation(session_id, answered)
+            if score is None or not feedback:
+                message = _get_groq().chat.completions.create(
+                    model=GROQ_MODEL,
+                    max_tokens=2000,
+                    temperature=0.0,
+                    messages=[{"role": "user", "content": prompt}],
+                )
+                response_text = message.choices[0].message.content or ""
+                if not response_text.strip():
+                    raise ValueError("the model returned an empty evaluation")
+                feedback = extract_feedback(response_text)
+                if score is None:
+                    # An interview that ended early is graded on what little it
+                    # contains, and the evaluator only ever sees the answers that
+                    # exist — so a candidate who quit after three questions could
+                    # be scored on their three best moments and out-rank someone
+                    # who sat the whole thing. The completion penalty is applied
+                    # here, server-side and deterministically, for the same reason
+                    # the category percentages are: it must not be something the
+                    # model can be talked out of, or the browser can forge.
+                    score, feedback = _apply_completion_penalty(
+                        extract_score(response_text), feedback, answered)
+                elif answered < MIN_QUESTIONS:
+                    # Scored before feedback was stored. The score stands; whether
+                    # it included a penalty is not known, so none is claimed.
+                    feedback += (f"\n\n## Incomplete Interview\nThis interview has {answered} of the "
+                                 f"{MIN_QUESTIONS} required answers. The score shown is the one "
+                                 "originally recorded.")
+
+            with _eval_lock:
+                _eval_store[session_id] = {"score": score, "feedback": feedback, "answers": answered,
+                                           "evaluated_at": time.time()}
+                _flush_eval_store(_eval_store)
+            try:
+                record_score(session_id, score, answered, feedback)
+            except Exception as exc:
+                log.error("Could not record the score for session %s: %s", session_id, exc)
+            return score, feedback
 
     try:
         # Blocking SDK call — same reasoning as /api/transcribe above.
-        response_text = await run_in_threadpool(_evaluate)
+        score, feedback = await run_in_threadpool(_evaluate)
+    except HTTPException:
+        raise
     except Exception as e:
         log.error("Evaluation failed for session %s: %s", session_id, e)
         raise HTTPException(status_code=502, detail="Failed to generate the evaluation. Please try again shortly.")
-
-    if not response_text:
-        # Another request won the race and cached the evaluation while we waited.
-        cached = _eval_store.get(session_id)
-        if cached:
-            return _build_result(log_rows, first_entry, float(cached["score"]), str(cached["feedback"]))
-        raise HTTPException(status_code=502, detail="Failed to generate the evaluation. Please try again shortly.")
-
-    # Extract score and feedback
-    score = extract_score(response_text)
-    feedback = extract_feedback(response_text)
-
-    # An interview that ended early is graded on what little it contains, and
-    # the evaluator only ever sees the answers that exist — so a candidate who
-    # quit after three questions could be scored on their three best moments
-    # and out-rank someone who sat the whole thing. The completion penalty is
-    # applied here, server-side and deterministically, for the same reason the
-    # category percentages are: it must not be something the model can be
-    # talked out of, or the browser can forge.
-    score, feedback = _apply_completion_penalty(score, feedback, len(log_rows))
-    # Fill the score into this session's existing row. The previous call here
-    # appended a free-floating ["Evaluation", "Score: x", "Feedback: y"] row,
-    # whose cells landed under the Question/Answer/Session_id headers and so
-    # showed up as a bogus extra record in the sheet.
-    await run_in_threadpool(record_score, session_id, score)
-
-    # Persist so later views of this session reuse this exact evaluation.
-    with _eval_lock:
-        _eval_store[session_id] = {"score": score, "feedback": feedback, "evaluated_at": time.time()}
-        _flush_eval_store(_eval_store)
 
     # The score just changed this session's row; drop the read cache so the
     # admin results list shows it immediately instead of after the TTL.
@@ -1094,7 +1331,9 @@ EVALUATION GUIDELINES:
 
     # The interview is over and scored — release the agent's per-session state
     # (chat history, covered topics, difficulty) instead of waiting out its TTL.
-    end_session(session_id)
+    # Not when the result was opened mid-interview: the candidate still needs it.
+    if not interview_in_progress(session_id, len(log_rows)):
+        end_session(session_id)
 
     return _build_result(log_rows, first_entry, score, feedback)
 
@@ -1165,6 +1404,11 @@ def _build_result(log_rows: list, first_entry: dict, score: float, feedback: str
         face_lost_seconds=_final("FaceLostSeconds"),
         multiple_faces_count=_final("MultipleFacesCount"),
         movement_events=_final("MovementEvents"),
+        # Counters are cumulative, so any saved YES means the interview crossed
+        # the threshold. Entries from before the flag existed have none.
+        movement_flagged=any(stored_movement_flag(e.get("MovementFlag")) for e in log_rows),
+        multi_face_photo_count=(len(first_entry.get("MultiFacePhotos") or [])
+                                or _to_int_safe(first_entry.get("MultiFacePhotoCount"))),
     )
 
 def extract_category_scores(feedback: str, score: float) -> tuple[int, int, int]:

@@ -33,6 +33,10 @@ services:
       # live in the environment and therefore survive restarts.
       - key: INVITE_CODES
         sync: false
+      # Signs session ids. Optional: without it a key is derived from
+      # GROQ_API_KEY, so rotating that key ends interviews in progress.
+      - key: SESSION_SECRET
+        sync: false
       # ── CORS ────────────────────────────────────────────────────────────
       # The frontend is served from Hostinger, so this MUST list that origin
       # (comma-separated for more than one). Leaving it unset falls back to "*".

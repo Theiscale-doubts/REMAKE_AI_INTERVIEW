@@ -73,10 +73,11 @@ def test_oversized_consent_value_is_rejected():
     assert r.status_code == 422
 
 
-def test_consent_column_is_last_and_qa_columns_unmoved():
-    """New columns go on the tail so no existing sheet row gets re-labelled."""
-    assert storage.CSV_HEADERS[-1] == "ConsentAcceptedAt"
-    assert storage.CSV_HEADERS[-2] == "CopyAttempts"
+def test_consent_column_is_on_the_tail_and_qa_columns_unmoved():
+    """New columns go on the tail so no existing sheet row gets re-labelled.
+    Later columns may follow it; its own position must never change."""
+    tail = storage.CSV_HEADERS.index("A20") + 1
+    assert storage.CSV_HEADERS[tail:tail + 2] == ["CopyAttempts", "ConsentAcceptedAt"]
     assert storage.CSV_HEADERS.index("Q1") == len(storage.BASE_HEADERS)
 
 
