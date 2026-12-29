@@ -814,9 +814,41 @@ def _normalize_domain(domain: str) -> str:
         return DEFAULT_DOMAIN
     return resolved
 
+# How a required topic is recognised in a question that was already asked.
+_REQUIRED_TAG_WORDS = {"SQL": r"\bsql\b", "Python": r"\b(?:python|pandas|numpy)\b"}
+
+
+def _resume(state: SessionState, question_number: int, asked: list[tuple[str, str]]) -> None:
+    """Rebuild what matters of a lost session: how far it got, what was asked,
+    and which required topics are done. Difficulty and the performance tally
+    start over, since the ratings behind them are not stored."""
+    state.question_count = question_number - 1
+    state.total_questions = min(MAX_QUESTIONS, max(MIN_QUESTIONS, question_number))
+
+    asked = asked[:question_number]
+    questions = [q for q, _ in asked]
+    # Whole questions rather than topic names, which are not stored. The prompt
+    # lists them as covered, which is what stops the model asking them again.
+    state.topics_covered = [" ".join(q.split())[:200] for q in questions[1:]]
+    for bucket in REQUIRED_TOPIC_QUOTAS.get(state.domain, []):
+        pattern = _REQUIRED_TAG_WORDS[bucket["tag"]]
+        done = sum(bool(re.search(pattern, q, re.IGNORECASE)) for q in questions)
+        state.required_covered[bucket["tag"]] = min(done, bucket["count"])
+
+    # The recent conversation, up to the question now being answered. The answer
+    # to that one is this turn's message.
+    for i, (question, answer) in enumerate(asked[-(HISTORY_TURNS_TO_KEEP + 1):], 1):
+        state.history.add_ai_message(question)
+        if i < min(len(asked), HISTORY_TURNS_TO_KEEP + 1):
+            state.history.add_user_message(answer)
+
+
 def run_agent_turn(message: str, session_id: str, domain: str | None = None, name: str | None = None,
-                   question_number: int | None = None):
+                   question_number: int | None = None, asked: list[tuple[str, str]] | None = None):
     """Take the answer to `question_number` and return the next question.
+
+    `asked` is every (question, answer) saved so far. It is only used when the
+    session's state has been lost to a restart, to carry on from there.
 
     Repeating a question number returns the reply already given for it. Without
     one (an older client), every call counts as a new answer.
@@ -829,6 +861,9 @@ def run_agent_turn(message: str, session_id: str, domain: str | None = None, nam
         if question_number is not None and question_number == state.last_question_number:
             log.info("session=%s repeated turn for question %d", session_id, question_number)
             return state.last_response
+        if state.question_count == 0 and question_number is not None and question_number > 1:
+            _resume(state, question_number, asked or [])
+            log.info("session=%s resumed at question %d", session_id, question_number)
         response = _take_turn(state, message, session_id, name)
         state.last_question_number = question_number
         state.last_response = response

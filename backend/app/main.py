@@ -841,6 +841,11 @@ async def chat_endpoint(request: ChatRequest, http_request: Request):
     # An interview is at most 14 turns; the rest is room for retries.
     _enforce_session_quota("chat", request.session_id, limit=60)
 
+    # Only matters after a restart; otherwise this returns straight away.
+    await run_in_threadpool(_restore_after_restart, request.session_id)
+    with _store_lock:
+        asked = [(e["Question"], e["Answer"]) for e in _session_qa.get(request.session_id, [])]
+
     try:
         # run_agent_turn does a blocking LLM call; keep it off the event loop.
         agent_response = await run_in_threadpool(
@@ -850,6 +855,7 @@ async def chat_endpoint(request: ChatRequest, http_request: Request):
             domain=request.domain,
             name=request.name,
             question_number=request.question_number,
+            asked=asked,
         )
     except NoLLMProviderError as e:
         log.error("/api/chat unavailable: %s", e)

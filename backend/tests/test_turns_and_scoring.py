@@ -204,3 +204,74 @@ def test_empty_evaluation_is_an_error_and_is_not_stored(env, monkeypatch):
             chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **k: empty))))
         assert client.get("/api/log/s").status_code == 502
     assert client.get("/api/log/s").json()["score"] == 8.0
+
+
+# ── Agent state after a restart ───────────────────────────────────────────
+
+class Recorder(Chain):
+    def invoke(self, payload, config=None):
+        self.prompt = payload["system_prompt"]
+        self.seen = [m.content for m in agent.get_session_history(config["configurable"]["session_id"]).messages]
+        return super().invoke(payload, config)
+
+
+ASKED = [("Introduce yourself.", "I am Asha"), ("What is overfitting?", "a2"),
+         ("In SQL, what does a LEFT JOIN do?", "a3"), ("Why fit a pandas scaler on train only?", "a4"),
+         ("What is a p-value?", "a5")]
+
+
+def test_a_lost_session_resumes_where_it_was(use):
+    chain = Recorder()
+    use(chain)
+    r = agent.run_agent_turn(ANSWER, "t", domain="datascience", question_number=5, asked=ASKED)
+    state = agent._sessions["t"]
+    assert state.question_count == 5 and not r["is_last_question"]
+    assert "Current question: 6 of 9" in chain.prompt
+    for question, _ in ASKED[1:]:
+        assert question in chain.prompt
+    # The question being answered comes last; its answer is this turn's message.
+    assert chain.seen[-1] == "What is a p-value?"
+    assert "a4" in chain.seen and "a5" not in chain.seen
+
+
+def test_required_topics_already_asked_are_not_asked_again(use):
+    use(Chain())
+    for n in range(5, 9):
+        agent.run_agent_turn(ANSWER, "t", domain="datascience", question_number=n, asked=ASKED)
+    assert agent._sessions["t"].required_covered == {"SQL": 2, "Python": 2}
+
+
+def test_an_extended_interview_ends_after_a_restart_rather_than_restarting(use):
+    use(Chain())
+    long = [(f"q{i}", f"a{i}") for i in range(1, 13)]
+    r = agent.run_agent_turn(ANSWER, "t", domain="hr", question_number=12, asked=long)
+    assert r["is_last_question"] and r["total_questions"] == 12
+
+
+def test_a_live_session_ignores_the_saved_answers(use):
+    use(Chain())
+    turn(1)
+    agent.run_agent_turn(ANSWER, "t", question_number=2, asked=ASKED)
+    assert agent._sessions["t"].question_count == 2
+
+
+def test_a_failed_first_turn_after_a_restart_can_be_retried(use):
+    use(Chain(RuntimeError("down")))
+    with pytest.raises(RuntimeError):
+        agent.run_agent_turn(ANSWER, "t", domain="hr", question_number=5, asked=ASKED)
+    use(Chain())
+    agent.run_agent_turn(ANSWER, "t", domain="hr", question_number=5, asked=ASKED)
+    assert agent._sessions["t"].question_count == 5
+
+
+def test_chat_after_a_restart_reads_the_interview_back_from_the_sheet(env, use):
+    for n in range(1, 4):
+        save("s", n)
+    flush()
+    env.restart()
+    chain = Recorder()
+    use(chain)
+    r = client.post("/api/chat", json={"session_id": "s", "message": "answer 3", "domain": "hr", "question_number": 3})
+    assert r.status_code == 200
+    assert "Current question: 4 of 9" in chain.prompt
+    assert "q2" in chain.seen and chain.seen[-1] == "q3"

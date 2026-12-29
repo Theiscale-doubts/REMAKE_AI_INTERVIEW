@@ -85,8 +85,8 @@ question, the next is tried. Transcription and the final evaluation always use G
 - New columns must be added at the end of `CSV_HEADERS`. Inserting one earlier
   would put existing rows under the wrong headings.
 - After a restart, a session's row is read back from the sheet before anything is
-  added to it. The agent's own memory (topics covered, difficulty) is not
-  restored, so a question may cover a topic again.
+  added to it. The agent picks up at the same question and knows what was already
+  asked. Difficulty starts again from the middle level.
 
 ## License
 
